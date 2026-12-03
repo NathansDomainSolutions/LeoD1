@@ -1,0 +1,17 @@
+[package]
+name = "galileo-core"
+description = "Sensor-agnostic Hebbian Galileo manifold: tent-kernel links, Huey's diagonal, full-signature Torgerson space, phase channel, criterion-pair readout."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+faer.workspace = true
+rayon.workspace = true
+serde.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

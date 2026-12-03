@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/galileo-core", "crates/galileo-ecg"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+galileo-core = { path = "crates/galileo-core" }
+faer = { version = "0.24", default-features = false, features = ["std", "rayon"] }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+rustc-hash = "2"
+thiserror = "2"
+proptest = "1"
+
+[profile.test]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,8 +1,0 @@
-# Woelfel's example: people like hot tea and iced tea but not lukewarm tea.
-# me is close to both ends and far from the middle: impossible in a flat space.
-# Known answer: broken triangles and an imaginary axis; the round trip is still exact.
-,me,hot tea,iced tea,lukewarm tea
-me,0,10,10,90
-hot tea,10,0,100,50
-iced tea,10,100,0,50
-lukewarm tea,90,50,50,0

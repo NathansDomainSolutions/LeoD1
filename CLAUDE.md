@@ -1,4 +1,38 @@
-# Delacroix: project and mathematical conventions
+# galileo-signal: project and mathematical conventions
+
+`galileo-signal` is a fork of Delacroix (branch `claude/review-fixes`,
+commit 551bf3b) that applies the same non-Euclidean Hebbian core to
+physiological signals: 1D waveforms (ECG) first, 2D (X-ray) and 3D (CT/MRI)
+sensors later. The Delacroix rules below (§1–§12) are kept verbatim and stay
+**binding**; §13 says how they carry over and what is new. Text-only parts of
+§10–§12 (sentences, grammar, `SELF`, the app) do not apply here.
+
+## 13. galileo-signal (requested by Oscar, December 2026)
+
+- **Invariants kept exactly**: single-pass Hebbian learning, no
+  back-propagation; no divisive normalisation anywhere (raw magnitudes,
+  negative eigenvalues, imaginary distances kept); the tent kernel with
+  `R = 3` and the `0.005` activation readout cut-off; the phase channel with
+  the `START` anchor and the agreeing-pairs bonus; no HRR.
+- **Sensors.** Raw data reaches the core only through `Sensor::encode`
+  (deterministic, training-free) and comes back through `Sensor::decode`
+  (the inverse transform). The core sees `Event { token, pos, slot }` only.
+  Several events may share a position (gap 0, full tent weight) and a slot.
+- **Criterion pair.** Labelled references fire their anchor at every position
+  of the sample (this re-admits labels, removed for text in §12, as Oscar
+  asked). The readout is raw `d²` to both anchors; no sigmoid, softmax or
+  probability. `d² < 0` to either anchor, or a broken triangle with the pair,
+  is flagged ATYPICAL / NEEDS REVIEW rather than forced to a side.
+- **Phase channel** learns from the unlabelled baseline only: it is the
+  subject's own order. Localisation = the destructive drop (best rival's
+  score − actual token's score) above the baseline's own ceiling per slot.
+- Concepts with no links at all are decoupled: Huey's lengths are computed
+  on the linked block (exact; it avoids faer `NoConvergence` on a large
+  never-fired vocabulary). A solver failure is an error, never zeros.
+
+---
+
+# Delacroix conventions (inherited)
 
 This repository is Oscar Gradisar's Delacroix (formerly Annie): a Hebbian text network
 (CATPAC lineage) whose concepts live in a Galileo space (Joseph Woelfel's
