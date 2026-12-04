@@ -4,15 +4,20 @@
 //!    unlabelled normal-sinus baseline, plus a few labelled references for
 //!    the criterion pair (`NORMAL_SINUS`: normal beats; `ANOMALY`: PVC,
 //!    missed beat, ST elevation). The novel artifact is never shown.
-//! 2. Held-out beats of every kind are read twice:
-//!    * **Phase / spin localisation.** The phase channel's agreement, slot by
-//!      slot, and its destructive drop (how far what is there scores below
-//!      what the baseline's phase predicts there). Slots whose drop exceeds
-//!      the most the baseline itself ever reached there are where the order
-//!      broke; `decode()` of the events in those slots projects them back onto
-//!      the waveform.
-//!    * **Criterion-pair geometry.** Raw signed `d²` to `NORMAL_SINUS` and
-//!      `ANOMALY`, and the verdict (nearer anchor, or ATYPICAL).
+//! 2. Held-out beats of every kind are read in two stages:
+//!    * **Primary: phase detection and localisation.** The phase channel's
+//!      agreement, slot by slot, and its destructive drop (how far what is
+//!      there scores below what the baseline's phase predicts there). Slots
+//!      whose drop exceeds the most the baseline itself ever reached there
+//!      are where the order broke. A beat with any such slot is `ANOMALY`,
+//!      one with none `NORMAL_SINUS` (Oscar, December 2026); `decode()` of
+//!      the events in those slots projects them back onto the waveform.
+//!    * **Secondary: criterion-pair geometry (diagnostic).** The beat placed
+//!      in the map by Gower's rule, its raw signed `d²` to `NORMAL_SINUS` and
+//!      `ANOMALY`, and the geometric verdict (nearer anchor, or ATYPICAL).
+//!      Reported, not used for the verdict: a beat never co-fires with an
+//!      anchor, so `d²→NORMAL − d²→ANOMALY` is the same for every beat (see
+//!      `galileo_core::criterion`).
 
 use crate::sensor::Wavelet1DSensor;
 use crate::synth::{Beat, Kind, Patient, Rng};
@@ -63,10 +68,18 @@ pub struct BeatResult {
     pub heatmap: Vec<f64>,
     /// Does the deepest drop's slot overlap the ground-truth region?
     pub hit: Option<bool>,
-    /// Criterion readout.
+    /// Secondary, diagnostic: the criterion-pair geometry.
     pub readout: Readout,
     /// Largest |decode(1) − signal|, mV.
     pub error: f64,
+}
+
+impl BeatResult {
+    /// The primary verdict: `ANOMALY` if any slot broke the baseline's
+    /// phase ceiling, else `NORMAL_SINUS`.
+    pub fn verdict(&self) -> &'static str {
+        ANCHORS[!self.flagged.is_empty() as usize]
+    }
 }
 
 /// Per-kind summary.
@@ -90,8 +103,10 @@ pub struct KindSummary {
     pub mean_d2: [f64; 2],
     /// Beats with d² < 0 to either anchor.
     pub imaginary: usize,
-    /// Verdict counts.
+    /// Primary (phase) verdict counts.
     pub verdicts: BTreeMap<String, usize>,
+    /// Secondary (geometry, diagnostic) verdict counts.
+    pub geometry: BTreeMap<String, usize>,
 }
 
 /// The whole evaluation.
@@ -101,6 +116,8 @@ pub struct Evaluation {
     pub map: MapReport,
     /// `d²` between the anchors.
     pub d2_pair: f64,
+    /// Axes the Gower placement divides by (the rest are rounding noise).
+    pub axes_used: usize,
     /// Every held-out beat.
     pub beats: Vec<BeatResult>,
     /// Summaries by kind.
@@ -143,7 +160,8 @@ pub fn run(p: &Protocol, sensor: &Wavelet1DSensor, config: Config) -> Evaluation
             let excess: Vec<f64> =
                 drop.iter().enumerate().map(|(k, &d)| d - ceiling.get(k).copied().unwrap_or(0.0)).collect();
             let flagged: Vec<u32> = (1..excess.len()).filter(|&k| excess[k] > 0.0).map(|k| k as u32).collect();
-            let weights: Vec<f64> = e.events.iter().map(|ev| if flagged.contains(&ev.slot) { 1.0 } else { 0.0 }).collect();
+            let weights: Vec<f64> =
+                e.events.iter().map(|ev| if flagged.contains(&ev.slot) { 1.0 } else { 0.0 }).collect();
             let heatmap = sensor.decode(&e, &weights);
             let deepest = flagged.iter().copied().max_by(|&a, &b| excess[a as usize].total_cmp(&excess[b as usize]));
             let hit = beat.truth.as_ref().map(|t| {
@@ -174,7 +192,8 @@ pub fn run(p: &Protocol, sensor: &Wavelet1DSensor, config: Config) -> Evaluation
             Verdict::Atypical(galileo_core::Atypical::Imaginary(_)) => "ATYPICAL(imaginary)".into(),
             Verdict::Atypical(galileo_core::Atypical::Triangle) => "ATYPICAL(triangle)".into(),
         };
-        *s.verdicts.entry(key).or_default() += 1;
+        *s.geometry.entry(key).or_default() += 1;
+        *s.verdicts.entry(r.verdict().to_string()).or_default() += 1;
     }
     for s in summary.values_mut() {
         let c = s.count.max(1) as f64;
@@ -185,7 +204,8 @@ pub fn run(p: &Protocol, sensor: &Wavelet1DSensor, config: Config) -> Evaluation
         s.mean_d2[1] /= c;
     }
     let [ia, ib] = pair.anchors.map(|k| m.anchor(k) as usize);
-    Evaluation { map: m.report.clone(), d2_pair: m.points.dist2(ia, ib), beats, summary }
+    let axes_used = beats.first().map_or(0, |r| r.readout.axes_used);
+    Evaluation { map: m.report.clone(), d2_pair: m.points.dist2(ia, ib), axes_used, beats, summary }
 }
 
 impl Evaluation {
@@ -197,13 +217,16 @@ impl Evaluation {
             "MAP  concepts {}  real {}  imaginary {}  null {}  warp {:.4}  round trip max|Δd²|/max|d²| {:.2e} (passes: {})\n",
             m.concepts, m.real_axes, m.imaginary_axes, m.null_axes, m.warp, m.round_trip.relative(), m.round_trip.passes()
         );
-        o += &format!("RULER d²(NORMAL_SINUS, ANOMALY) = {:.4e}\n", self.d2_pair);
-        o += "\nkind            n   Σagreement   Σdrop        flagged/beat  any-flag  deepest-in-truth  max|decode−x|   mean d²→NORMAL   mean d²→ANOMALY  d²<0  verdicts\n";
+        o += &format!(
+            "RULER d²(NORMAL_SINUS, ANOMALY) = {:.4e}   Gower placement on {} axes\n",
+            self.d2_pair, self.axes_used
+        );
+        o += "\nkind            n   Σagreement   Σdrop        flagged/beat  deepest-in-truth  max|decode−x|  verdict (phase)  | geometry (diagnostic): mean d²→NORMAL  mean d²→ANOMALY  d²<0  verdicts\n";
         for (k, s) in &self.summary {
             let hits = if *k == Kind::Normal { "—".to_string() } else { format!("{}/{}", s.hits, s.count) };
             o += &format!(
-                "{:<14} {:>3}  {:>11.3e}  {:>11.3e}  {:>12.2}  {:>4}/{:<3}  {:>16}  {:>10.3} mV  {:>15.4e}  {:>15.4e}  {:>4}  {:?}\n",
-                k.name(), s.count, s.mean_agreement, s.mean_drop, s.mean_flagged, s.any_flag, s.count, hits, s.max_reconstruction_error, s.mean_d2[0], s.mean_d2[1], s.imaginary, s.verdicts
+                "{:<14} {:>3}  {:>11.3e}  {:>11.3e}  {:>12.2}  {:>16}  {:>10.3} mV  {:?}  | {:>15.4e}  {:>15.4e}  {:>4}  {:?}\n",
+                k.name(), s.count, s.mean_agreement, s.mean_drop, s.mean_flagged, hits, s.max_reconstruction_error, s.verdicts, s.mean_d2[0], s.mean_d2[1], s.imaginary, s.geometry
             );
         }
         o

@@ -22,14 +22,19 @@ fn main() {
     let e = run(&protocol, &sensor, Config::default());
     print!("{}", e.report());
     for kind in galileo_ecg::synth::Kind::ALL {
-        let act: Vec<String> = e
+        let d: Vec<String> = e
             .beats
             .iter()
             .filter(|r| r.beat.kind == kind)
-            .take(5)
-            .map(|r| format!("{:.3}/{:.3} ev{}", r.readout.anchor_activation[0], r.readout.anchor_activation[1], r.readout.evoked.len()))
+            .take(4)
+            .map(|r| {
+                format!(
+                    "[{:.3e}, {:.3e}] direct [{:.3e}, {:.3e}]",
+                    r.readout.d2[0], r.readout.d2[1], r.readout.direct_d2[0], r.readout.direct_d2[1]
+                )
+            })
             .collect();
-        println!("anchor activation {:<14} {:?}", kind.name(), act);
+        println!("d² {:<14} {}", kind.name(), d.join("  "));
     }
     println!("\nexamples (first beat of each kind):");
     let mut seen = std::collections::BTreeSet::new();
@@ -37,13 +42,15 @@ fn main() {
         if !seen.insert(r.beat.kind) {
             continue;
         }
-        let peak = r.heatmap.iter().enumerate().fold((0, 0.0f64), |m, (i, &v)| if v.abs() > m.1 { (i, v.abs()) } else { m });
+        let peak =
+            r.heatmap.iter().enumerate().fold((0, 0.0f64), |m, (i, &v)| if v.abs() > m.1 { (i, v.abs()) } else { m });
         println!(
-            "  {:<14} truth {:?}  flagged slots {:?}  heatmap peak at sample {}  d² = [{:.3e}, {:.3e}]  {}",
+            "  {:<14} truth {:?}  flagged slots {:?}  heatmap peak at sample {}  verdict {}  | geometry d² = [{:.3e}, {:.3e}]  {}",
             r.beat.kind.name(),
             r.beat.truth,
             r.flagged,
             peak.0,
+            r.verdict(),
             r.readout.d2[0],
             r.readout.d2[1],
             r.readout.verdict.label()

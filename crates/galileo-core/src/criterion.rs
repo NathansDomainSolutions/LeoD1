@@ -2,14 +2,28 @@
 //!
 //! Two anchor concepts (`NORMAL_SINUS` / `ANOMALY` for ECG, `BENIGN` /
 //! `MALIGNANT` for imaging) sit in the map like any other concept. A new
-//! sample is read into the trained network: its tokens are clamped on,
-//! activation spreads through the centred links (CATPAC's `cycle`, bounded
-//! by the transfer function only), and every token concept above the
-//! readout cut-off (`activation_threshold`, 0.005) takes part. The sample's
-//! position is the activation-weighted **sum** of those concepts' vectors on
-//! every axis, real and imaginary (nothing divided, so a sample that evokes
-//! more lies farther out; the anchors are the ruler and are left out of the
-//! sum).
+//! sample is **placed** in the space by Gower's (1968) out-of-sample rule
+//! for classical scaling, approved by Oscar (December 2026):
+//!
+//! 1. The sample is read as one more concept that fires at every position of
+//!    the sample (as a reference fires its anchor): its links `w_s` to the
+//!    concepts by the same tent kernel, nothing learned. Its squared length
+//!    `S_ss` is Huey's computed diagonal of the links with the sample's row
+//!    added, and its signed squared distances to the concepts are the
+//!    triangle rule, `δ²_j = (S_ss + S_jj − 2 w_sj) × the criterion unit`.
+//! 2. `b_j = −½ (δ²_j − r_j)`, with `r_j` the mean of row `j` of the map's
+//!    `d²` (the sample's own constant terms drop out: the axes are centred).
+//! 3. On every axis `k`, `x_k = Σ_j b_j c_jk / λ_k` with the **signed**
+//!    eigenvalue `λ_k` and the concepts' coordinates `c_jk = u_jk √|λ_k|`.
+//!    This inverts the coordinate basis `V |Λ|^½`; it rescales no data. A
+//!    concept placed this way lands exactly on its own coordinates.
+//!
+//! Axes whose `|λ_k|` is at most `eigen_tolerance × max |λ|` are rounding
+//! noise of zero eigenvalues (concepts that never fired are one point, and
+//! a sample's spread over them has no direction in the map): the sample's
+//! coordinate there is 0, as every concept's is, up to rounding. Dividing by
+//! them would amplify rounding error, not measure anything. Every axis stays
+//! in the map and in the distances.
 //!
 //! The readout is the raw signed squared distance `d²` to each anchor with
 //! the space's signature. No sigmoid, no softmax, no probability. A sample
@@ -27,17 +41,13 @@
 //! computed diagonal and a zero-diagonal `W = Σ_k λ_k v_k v_kᵀ`, the
 //! triangle-rule distance between any two concepts is
 //! `d²(i,j) = Σ_k [ |λ_k|(v_ik² + v_jk²) − 2 λ_k v_ik v_jk ] ≥ Σ_k |λ_k| (|v_ik| − |v_jk|)² ≥ 0`.
-//! Pairwise concept distances are therefore never imaginary; the space's
-//! imaginary axes come from triangles those real distances break. And two
-//! concepts that never co-fired (a test sample and an anchor) have
-//! `d² = S_ii + S_jj`, which says nothing about the sample. So a sample has
-//! to be *placed* among the concepts, and only a placed point can have
-//! `d² < 0` to an anchor. How to place it is the open question noted in the
-//! README; the summed placement here is the first candidate.
+//! Pairwise concept distances are therefore never imaginary, and a sample
+//! and an anchor that never co-fired have `δ² = S_ss + S_aa`, which says
+//! nothing. Placed by its distances to *all* concepts, the sample's `d²` to
+//! an anchor is read from the geometry, and can be imaginary.
 
-use crate::activation::{spread, SpreadParams};
 use crate::manifold::Manifold;
-use crate::sensor::{Event, Token};
+use crate::sensor::Event;
 use serde::{Deserialize, Serialize};
 
 /// Why a sample was not given a side.
@@ -77,10 +87,13 @@ impl Verdict {
 /// Everything the readout measured for one sample.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Readout {
-    /// Token concepts above the cut-off, with their activation.
-    pub evoked: Vec<(Token, f32)>,
-    /// Activation each anchor reached (diagnostic; not used in the position).
-    pub anchor_activation: [f32; 2],
+    /// The sample's squared length `S_ss` (Huey's rule), unscaled.
+    pub length2: f64,
+    /// The direct triangle-rule `δ²` to the two anchors (`S_ss + S_aa − 2 w_sa`;
+    /// a diagnostic, not the readout).
+    pub direct_d2: [f64; 2],
+    /// Axes the placement used (`|λ| > eigen_tolerance × max |λ|`).
+    pub axes_used: usize,
     /// The sample's position on every axis (real axes first).
     pub position: Vec<f64>,
     /// Signed `d²` to the first and second anchor.
@@ -109,21 +122,24 @@ impl CriterionPair {
     /// Read a sample against the ruler.
     pub fn read(&self, m: &Manifold, events: &[Event]) -> Readout {
         let cfg = &m.config;
-        let mut inputs: Vec<u32> = events.iter().map(|e| e.token).filter(|&t| (t as usize) < m.tokens).collect();
-        inputs.sort_unstable();
-        inputs.dedup();
-        let s = spread(&m.links, &inputs, &SpreadParams::from_config(cfg));
-        let a = s.last();
-        let evoked: Vec<(Token, f32)> =
-            (0..m.tokens).filter(|&i| a[i] as f64 > cfg.activation_threshold).map(|i| (i as Token, a[i])).collect();
-        let pts = &m.points;
-        let mut position = vec![0.0; pts.dims()];
-        for &(i, x) in &evoked {
-            for (p, c) in position.iter_mut().zip(pts.row(i as usize)) {
-                *p += x as f64 * c;
-            }
+        let n = m.n();
+        let w_s = sample_links(m, events);
+        // Huey's diagonal with the sample's row added.
+        let mut aug = vec![0.0; (n + 1) * (n + 1)];
+        for i in 0..n {
+            aug[i * (n + 1)..i * (n + 1) + n].copy_from_slice(&m.w[i * n..(i + 1) * n]);
+            aug[i * (n + 1) + n] = w_s[i];
+            aug[n * (n + 1) + i] = w_s[i];
         }
+        let length2 = crate::space::lengths(&aug, n + 1).expect("eigendecomposition of the links")[n];
+        let delta2: Vec<f64> =
+            (0..n).map(|j| cfg.criterion_distance * (length2 + m.lengths[j] - 2.0 * w_s[j])).collect();
+        let position = gower(m, &delta2);
+        let pts = &m.points;
         let [ia, ib] = self.anchors.map(|k| m.anchor(k) as usize);
+        let direct_d2 = [delta2[ia], delta2[ib]];
+        let lam_max = m.space.eigenvalues.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
+        let axes_used = m.space.eigenvalues.iter().filter(|x| x.abs() > cfg.eigen_tolerance * lam_max).count();
         let d2 = [pts.dist2_to(ia, &position), pts.dist2_to(ib, &position)];
         let d2_pair = pts.dist2(ia, ib);
         let tol = cfg.eigen_tolerance * cfg.criterion_distance;
@@ -143,8 +159,57 @@ impl CriterionPair {
         } else {
             Verdict::Nearer(names(1))
         };
-        Readout { evoked, anchor_activation: [a[ia], a[ib]], position, d2, d2_pair, triangle_holds, verdict }
+        Readout { length2, direct_d2, axes_used, position, d2, d2_pair, triangle_holds, verdict }
     }
+}
+
+/// The links a sample would have as one more concept firing at every
+/// position of the sample: the tent kernel, `learning_rate · (1 − g/R)` for
+/// each of its events `g < R` from one of its positions (gap 0: full rate).
+/// Read, not learned. Length `m.n()`; only sensor tokens get links.
+pub fn sample_links(m: &Manifold, events: &[Event]) -> Vec<f64> {
+    let cfg = &m.config;
+    let r = cfg.link_radius.max(1) as f64;
+    let mut at: Vec<Event> = events.to_vec();
+    at.sort_unstable_by_key(|e| (e.pos, e.slot));
+    at.dedup_by_key(|e| (e.pos, e.slot));
+    let mut w = vec![0.0; m.n()];
+    for p in &at {
+        for e in events.iter().filter(|e| (e.token as usize) < m.tokens) {
+            let k = 1.0 - p.gap(e) / r;
+            if k > 0.0 {
+                w[e.token as usize] += cfg.learning_rate * k;
+            }
+        }
+    }
+    w
+}
+
+/// Gower's out-of-sample placement from signed squared distances `delta2`
+/// to every concept of `m` (see the module notes): `x_k = Σ_j b_j c_jk / λ_k`,
+/// `b_j = −½ (δ²_j − r_j)`, signed `λ_k`; 0 on axes with
+/// `|λ_k| ≤ eigen_tolerance × max |λ|`.
+pub fn gower(m: &Manifold, delta2: &[f64]) -> Vec<f64> {
+    let n = m.n();
+    let pts = &m.points;
+    let b: Vec<f64> =
+        (0..n).map(|j| -0.5 * (delta2[j] - m.d2[j * n..(j + 1) * n].iter().sum::<f64>() / n as f64)).collect();
+    let ev = &m.space.eigenvalues;
+    let lam_max = ev.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
+    let floor = m.config.eigen_tolerance * lam_max;
+    // Real axis a has eigenvalue ev[a] (descending); imaginary axis a has
+    // ev[len − 1 − a] (most negative first).
+    let lambda = |k: usize| if k < pts.real_dims { ev[k] } else { ev[ev.len() - 1 - (k - pts.real_dims)] };
+    (0..pts.dims())
+        .map(|k| {
+            let l = lambda(k);
+            if l.abs() <= floor {
+                0.0
+            } else {
+                (0..n).map(|j| b[j] * pts.row(j)[k]).sum::<f64>() / l
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -152,6 +217,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::manifold::Sample;
+    use crate::sensor::Token;
 
     fn line(tokens: &[Token]) -> Vec<Event> {
         tokens.iter().enumerate().map(|(p, &t)| Event { token: t, pos: [p as i32, 0, 0], slot: p as u32 + 1 }).collect()
@@ -168,13 +234,29 @@ mod tests {
         let pair = CriterionPair::named(&m, "A", "B").unwrap();
         let r = pair.read(&m, &line(&[0, 1, 2, 3]));
         assert!(r.d2.iter().all(|x| x.is_finite()) && r.d2_pair > 0.0);
-        assert!(!r.evoked.is_empty());
+        assert!(r.length2 > 0.0 && r.axes_used > 0);
         assert_eq!(r.position.len(), m.points.dims());
         // The verdict follows the stated rules exactly.
         match &r.verdict {
             Verdict::Atypical(Atypical::Imaginary(v)) => assert!(!v.is_empty() && r.d2.iter().any(|&x| x < 0.0)),
             Verdict::Atypical(Atypical::Triangle) => assert!(!r.triangle_holds),
             Verdict::Nearer(name) => assert_eq!(name == "A", r.d2[0] <= r.d2[1]),
+        }
+    }
+
+    #[test]
+    fn gower_puts_a_concept_back_on_its_own_coordinates() {
+        let mut samples: Vec<Sample> = (0..8).map(|_| Sample { events: line(&[0, 1, 2, 3]), label: None }).collect();
+        samples.push(Sample { events: line(&[0, 4, 5, 3, 1]), label: Some(1) });
+        samples.push(Sample { events: line(&[2, 1, 0]), label: Some(0) });
+        let m = Manifold::train(Config::default(), 8, &["A", "B"], &samples).unwrap();
+        let n = m.n();
+        for j in 0..n {
+            let x = gower(&m, &m.d2[j * n..(j + 1) * n]);
+            let scale = m.d2.iter().fold(0.0f64, |a, &v| a.max(v.abs()));
+            for i in 0..n {
+                assert!((m.points.dist2_to(i, &x) - m.d2[i * n + j]).abs() <= 1e-8 * scale, "concept {j} vs {i}");
+            }
         }
     }
 }

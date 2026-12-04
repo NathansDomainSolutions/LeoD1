@@ -18,11 +18,21 @@ sensors later. The Delacroix rules below (§1–§12) are kept verbatim and stay
   (deterministic, training-free) and comes back through `Sensor::decode`
   (the inverse transform). The core sees `Event { token, pos, slot }` only.
   Several events may share a position (gap 0, full tent weight) and a slot.
+- **Two-stage readout (Oscar, December 2026).** The phase channel is the
+  primary verdict: a sample with any slot past the baseline's ceiling is
+  `ANOMALY`, otherwise `NORMAL_SINUS`. The criterion-pair geometry is a
+  secondary, diagnostic readout.
 - **Criterion pair.** Labelled references fire their anchor at every position
   of the sample (this re-admits labels, removed for text in §12, as Oscar
-  asked). The readout is raw `d²` to both anchors; no sigmoid, softmax or
-  probability. `d² < 0` to either anchor, or a broken triangle with the pair,
-  is flagged ATYPICAL / NEEDS REVIEW rather than forced to a side.
+  asked). Both anchors are wired the same way. Wiring `ANOMALY` only where it
+  diverges from the baseline skewed the anchors' lengths and was reverted. A
+  sample is placed by Gower's out-of-sample rule, `x_k = Σ_j b_j c_jk / λ_k`
+  with the signed eigenvalue (approved by Oscar: inverting the coordinate
+  basis is not a normalisation). Axes with `|λ| ≤ eigen_tolerance · max|λ|`
+  are rounding noise of zero and get coordinate 0. The readout is raw `d²` to
+  both anchors; no sigmoid, softmax or probability. `d² < 0` to either anchor,
+  or a broken triangle with the pair, is flagged ATYPICAL / NEEDS REVIEW
+  rather than forced to a side.
 - **Phase channel** learns from the unlabelled baseline only: it is the
   subject's own order. Localisation = the destructive drop (best rival's
   score − actual token's score) above the baseline's own ceiling per slot.
