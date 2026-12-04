@@ -15,8 +15,8 @@ Forked from [Delacroix](https://github.com/NathansDomainSolutions/Delacroix) `cl
 | `galileo-ecg` | Haar `Wavelet1DSensor` (encode/decode), synthetic ECG with injected PVC / missed beat / ST elevation / novel artifact, MIT-BIH WFDB loader (checksum-verified), N = 1 evaluation on synthetic and real records |
 
 ```sh
-cargo test --release                                       # 42 tests; 1 open target ignored
-cargo test --release -- --ignored                          # the open target (currently failing)
+cargo test --release                                       # 42 tests; 2 open targets ignored
+cargo test --release -- --ignored                          # the open targets (currently failing)
 cargo run --release -p galileo-ecg --example n1_report     # the two-stage readout
 cargo run --release -p galileo-ecg --example mitdb_report -- 100 119   # real records (see below)
 ```
@@ -80,7 +80,7 @@ Phase verdict on patients 3, 7, 42 and 1000 (all checked by the tests):
 - To say anything, the geometry needs a link between a beat and the anchors, or a placement of only
   the phase-flagged tokens rather than the whole beat. Both need Oscar's decision.
 
-## Real MIT-BIH records 100 and 119 (MLII, out of the box)
+## Real MIT-BIH records 100 and 119 (MLII)
 
 Download `100` and `119` (`.hea`, `.dat`, `.atr`) from https://physionet.org/files/mitdb/1.0.0/
 into `data/mitdb/` (gitignored). The loader converts samples to millivolts with the header's gain
@@ -118,10 +118,41 @@ What does not carry over from the synthetic data:
 - **200 beats is 3–4 minutes.** Its ceilings do not cover the rest of a 30-minute strip, and
   specificity falls in the last quarter.
 
+## Sensor calibration (Oscar, December 2026)
+
+Three changes, made after the uncalibrated run above (commit 3333f94):
+- `a4` makes no tokens. It is the band below about 8 Hz, so it carries the level and DC offset, and
+  also the P and T waves and the ST segment.
+- Bins run ±20 (was ±10), with the same steps in mV.
+- The MIT-BIH baseline is the first 400 `N` beats (`mitdb::BASELINE`).
+
+Each change measured separately, all with a 400-beat baseline:
+
+| Setting | 100 specificity | 100 A flagged | 100 sensitivity | 119 specificity | 119 V flagged | Decode error 100 / 119 (mV) |
+|---|---|---|---|---|---|---|
+| uncalibrated (200 N) | 72.9% | 18/32 | 57.6% | 86.9% | 385/385 | 0.26 / 0.72 |
+| 400 N only | 89.0% | 16/29 | 56.7% | 92.5% | 323/323 | 0.28 / 0.76 |
+| + bins ±20 | 89.0% | 16/29 | 56.7% | 92.5% | 323/323 | 0.28 / 0.28 |
+| **+ a4 dropped (default)** | **94.5%** | **13/29** | **46.7%** | **96.2%** | **323/323** | 0.23 / 0.24 (tokenized bands); 0.70 / 2.01 (raw) |
+
+- Bins ±20 end the clamping on 119 (it had 66 `a4` and 30 `d4` coefficients clamped) but change no
+  verdict.
+- Dropping `a4` gives the whole specificity gain and costs A beats. With `a4` gone, `decode` rebuilds
+  the bands the tokens carry and no longer the raw window.
+- On the synthetic suite it costs ST elevation (patient 7: 25/30) and missed beats (patients 3, 42
+  and 1000 now 0/30). Both are open, ignored targets on every patient.
+- **Not adopted, probed for comparison:** keeping `a4` and removing only the window's own mean (the
+  single DC coefficient of a full-depth Haar transform) gave specificity 89.9% on 100 and 94.4% on
+  119, with A flagged 22/29 (76%) and V 323/323.
+
+Records 208 and 213 contain fusion beats for later out-of-distribution tests: 208 has 1586 N, 992 V,
+373 F, 2 S and 2 Q; 213 has 2641 N, 220 V, 362 F, 25 A and 3 a.
+
 ## Status of the pieces
 
 - Wavelet sensor: deterministic, exactly invertible Haar transform. Fixed quantization steps of 0.5,
-  0.4, 0.3, 0.25 and 0.25 mV for a4, d4, d3, d2 and d1. Normal beats reconstruct within 0.26 mV.
+  0.4, 0.3, 0.25 and 0.25 mV for a4, d4, d3, d2 and d1, and bins of ±20. `a4` makes no tokens.
+  Synthetic normal beats' tokenized bands reconstruct within 0.22 mV.
   Finer steps let ordinary noise drop as deeply as any anomaly.
 - WFDB loader: header, format-212 and MIT `.atr` parsing are unit-tested on hand-built bytes and
   verified on the real records 100 and 119 (first value, checksum, PhysioNet's beat counts).

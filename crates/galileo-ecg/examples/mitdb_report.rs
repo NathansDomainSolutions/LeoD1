@@ -5,7 +5,7 @@
 //! `cargo run --release -p galileo-ecg --example mitdb_report -- 100 119`.
 
 use galileo_core::Config;
-use galileo_ecg::mitdb::{evaluate, NORMAL};
+use galileo_ecg::mitdb::{evaluate, BASELINE, NORMAL};
 use galileo_ecg::wfdb::{is_beat, symbol, Record};
 use galileo_ecg::Wavelet1DSensor;
 use std::collections::BTreeMap;
@@ -14,8 +14,15 @@ use std::path::Path;
 fn main() {
     let records: Vec<String> = std::env::args().skip(1).collect();
     let records = if records.is_empty() { vec!["100".into(), "119".into()] } else { records };
-    let baseline = std::env::var("GALILEO_BASELINE").ok().map_or(200, |v| v.parse().expect("baseline"));
-    let sensor = Wavelet1DSensor::default();
+    let baseline = std::env::var("GALILEO_BASELINE").ok().map_or(BASELINE, |v| v.parse().expect("baseline"));
+    let mut sensor = Wavelet1DSensor::default();
+    // Comparison hooks: GALILEO_APPROX=1 keeps a4 tokens; GALILEO_BINS=10.
+    if std::env::var("GALILEO_APPROX").is_ok_and(|v| v == "1") {
+        sensor.approx = true;
+    }
+    if let Ok(v) = std::env::var("GALILEO_BINS") {
+        sensor.bins = v.parse().expect("bins");
+    }
     for name in records {
         let rec = match Record::open(&Path::new("data/mitdb").join(&name)) {
             Ok(r) => r,
@@ -58,12 +65,15 @@ fn main() {
         let f = &e.fit;
         let bands = ["a4", "d4", "d3", "d2", "d1"];
         let clamp: Vec<String> = (0..bands.len())
-            .map(|b| format!("{} {}/{} (max |bin| {})", bands[b], f.clamped[b], f.coefficients[b], f.max_bin[b]))
+            .map(|b| {
+                let note = if b == 0 && !sensor.approx { ", not tokenized" } else { "" };
+                format!("{} {}/{} (max |bin| {}{note})", bands[b], f.clamped[b], f.coefficients[b], f.max_bin[b])
+            })
             .collect();
         println!("fit     clamped at ±{}: {}", sensor.bins, clamp.join(", "));
         println!(
-            "        max |decode − x| {:.3} mV; mean level before P {:+.3} mV; mean R above it {:.3} mV",
-            f.max_error, f.mean_level, f.mean_r
+            "        max |decode − x| {:.3} mV (vs tokenized bands {:.3} mV); mean level before P {:+.3} mV; mean R above it {:.3} mV",
+            f.max_error, f.max_error_kept, f.mean_level, f.mean_r
         );
         println!("\n  label  beats  flagged ANOMALY");
         for (code, (n, k)) in e.breakdown() {

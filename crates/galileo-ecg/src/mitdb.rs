@@ -23,6 +23,10 @@ use std::collections::BTreeMap;
 /// The `N` annotation code.
 pub const NORMAL: u8 = 1;
 
+/// Default baseline: the record's first 400 `N` beats (about 5–8 minutes;
+/// 200 did not cover a 30-minute strip's variation).
+pub const BASELINE: usize = 400;
+
 /// One evaluated beat.
 #[derive(Clone, Debug)]
 pub struct BeatRead {
@@ -50,8 +54,12 @@ pub struct Fit {
     pub clamped: Vec<usize>,
     /// Largest |bin| per band before clamping.
     pub max_bin: Vec<i32>,
-    /// Largest |decode(all) − window|, mV.
+    /// Largest |decode(all) − window|, mV: what the tokens can show of the
+    /// raw window.
     pub max_error: f64,
+    /// Largest |decode(all) − the window's tokenized bands|, mV: the
+    /// quantization error alone (equals `max_error` when every band is kept).
+    pub max_error_kept: f64,
     /// Mean of each window's first 25 samples (100 ms of the PR segment
     /// side), mV: where the baseline sits.
     pub mean_level: f64,
@@ -98,6 +106,8 @@ pub fn fit(sensor: &Wavelet1DSensor, windows: &[Vec<f64>]) -> Fit {
         let e = sensor.encode(w);
         let back = sensor.decode(&e, &vec![1.0; e.events.len()]);
         f.max_error = back.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(f.max_error, f64::max);
+        let kept = sensor.tokenized(w);
+        f.max_error_kept = back.iter().zip(&kept).map(|(a, b)| (a - b).abs()).fold(f.max_error_kept, f64::max);
         let level = w[..25].iter().sum::<f64>() / 25.0;
         f.mean_level += level;
         f.mean_r += w[R_AT] - level;

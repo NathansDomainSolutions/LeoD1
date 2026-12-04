@@ -70,7 +70,7 @@ pub struct BeatResult {
     pub hit: Option<bool>,
     /// Secondary, diagnostic: the criterion-pair geometry.
     pub readout: Readout,
-    /// Largest |decode(1) − signal|, mV.
+    /// Largest |decode(1) − the signal's tokenized bands|, mV.
     pub error: f64,
 }
 
@@ -93,7 +93,7 @@ pub struct KindSummary {
     pub mean_drop: f64,
     /// Mean number of flagged slots.
     pub mean_flagged: f64,
-    /// Largest |decode(1) − signal|, mV.
+    /// Largest |decode(1) − the signal's tokenized bands|, mV.
     pub max_reconstruction_error: f64,
     /// Beats whose deepest drop lies in the ground truth (anomalies).
     pub hits: usize,
@@ -155,7 +155,7 @@ pub fn run(p: &Protocol, sensor: &Wavelet1DSensor, config: Config) -> Evaluation
         for beat in patient.beats(&mut rng, kind, p.held_out) {
             let e = enc(&beat);
             let recon = sensor.decode(&e, &vec![1.0; e.events.len()]);
-            let error = recon.iter().zip(&beat.signal).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            let error = recon.iter().zip(&sensor.tokenized(&beat.signal)).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
             let PhaseProfile { agreement, drop } = m.phase_profile(&e.events, rival);
             let excess: Vec<f64> =
                 drop.iter().enumerate().map(|(k, &d)| d - ceiling.get(k).copied().unwrap_or(0.0)).collect();

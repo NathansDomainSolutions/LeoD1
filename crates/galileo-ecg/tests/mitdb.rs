@@ -3,7 +3,7 @@
 //! the files these tests print a note and pass.
 
 use galileo_core::Config;
-use galileo_ecg::mitdb::evaluate;
+use galileo_ecg::mitdb::{evaluate, BASELINE};
 use galileo_ecg::wfdb::{is_beat, symbol, Record};
 use galileo_ecg::Wavelet1DSensor;
 use std::collections::BTreeMap;
@@ -41,7 +41,7 @@ fn records_load_in_millivolts_with_physionets_beat_counts() {
 #[test]
 fn record_119_pvcs_are_all_flagged_out_of_the_box() {
     let Some(r) = open("119") else { return };
-    let e = evaluate(&r, 0, &Wavelet1DSensor::default(), Config::default(), 200);
+    let e = evaluate(&r, 0, &Wavelet1DSensor::default(), Config::default(), BASELINE);
     let (n, k) = e.breakdown()[&5];
     assert_eq!(k, n, "V beats flagged {k}/{n}");
 }
