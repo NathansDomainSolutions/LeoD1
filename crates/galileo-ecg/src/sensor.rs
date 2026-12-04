@@ -9,8 +9,8 @@
 //! centre sample gives its grid position (`frame` samples per grid unit) and
 //! its scan slot (`position + 1`; slot 0 is the beat's `START` anchor).
 //!
-//! DC removal (Oscar, December 2026: baseline wander and DC offset made new
-//! tokens on real records). With `remove_dc` the window's own mean is
+//! DC removal (baseline wander and DC offset made new tokens on real
+//! records). With `remove_dc` the window's own mean is
 //! subtracted before the transform: exactly the single DC coefficient of a
 //! full-depth Haar transform of the window, so every other part of `a_L`
 //! (P, T, ST, below about 8 Hz) is kept. `approx: false` would instead leave
@@ -48,14 +48,15 @@ pub struct Wavelet1DSensor {
 
 impl Default for Wavelet1DSensor {
     /// 256-sample beat windows (≈1 s at 250 Hz), 4 Haar levels, 8-sample
-    /// slots (32 ms), 8 segments, bins −20..=20 (±10 clamped record 119's
-    /// R waves), window mean removed, steps (mV) 0.5, 0.4, 0.3,
+    /// slots (32 ms), 8 segments, bins −24..=24 (±10 clamped record 119's
+    /// R waves; ±20 left record 213's a4 at exactly the edge, |bin| 20),
+    /// window mean removed, steps (mV) 0.5, 0.4, 0.3,
     /// 0.25, 0.25 for a4, d4, d3, d2, d1. Steps this coarse keep the
     /// patient's own beat-to-beat noise inside one bin, so the phase channel
     /// hears morphology, not noise (finer steps: 0.25…0.04 gave the baseline
     /// itself drops as deep as any anomaly).
     fn default() -> Self {
-        Wavelet1DSensor { len: 256, levels: 4, frame: 8, segments: 8, bins: 20, approx: true, remove_dc: true, steps: vec![0.5, 0.4, 0.3, 0.25, 0.25] }
+        Wavelet1DSensor { len: 256, levels: 4, frame: 8, segments: 8, bins: 24, approx: true, remove_dc: true, steps: vec![0.5, 0.4, 0.3, 0.25, 0.25] }
     }
 }
 

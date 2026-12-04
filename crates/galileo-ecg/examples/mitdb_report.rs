@@ -52,6 +52,11 @@ fn main() {
         );
         println!("        {}: {lo:.3} .. {hi:.3} mV   beat annotations {counts:?}", rec.channels[0].name);
         let e = evaluate(&rec, 0, &sensor, Config::default(), baseline);
+        // GALILEO_DUMP=dir writes every beat's verdict (sample, code, flagged slots) to dir/<rec>.txt.
+        if let Ok(dir) = std::env::var("GALILEO_DUMP") {
+            let lines: Vec<String> = e.beats.iter().map(|b| format!("{} {} {:?}", b.sample, b.code, b.flagged)).collect();
+            std::fs::write(Path::new(&dir).join(format!("{name}.txt")), lines.join("\n")).expect("dump");
+        }
         let m = &e.map;
         println!(
             "map     {} N beats, trained through sample {} ({:.1} min); tokens used {} of {}; real {} imaginary {} warp {:.4} round trip {:.1e}",

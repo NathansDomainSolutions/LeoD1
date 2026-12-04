@@ -15,7 +15,7 @@
 //! sum of outer products `a aᵀ`, positive semidefinite, so its map is always
 //! flat. The computed diagonal is not tied to the links that way, so the
 //! links' own disagreements show up as imaginary axes. Nothing taken from the
-//! data rescales anything (CLAUDE.md §2).
+//! data rescales anything (SPEC.md §2).
 
 use crate::mat::Mat32;
 use serde::{Deserialize, Serialize};

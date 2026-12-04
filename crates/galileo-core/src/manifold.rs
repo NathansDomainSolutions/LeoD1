@@ -53,7 +53,7 @@ pub enum ManifoldError {
     BadLabel(usize),
 }
 
-/// The numbers every change to the geometry is reported with (CLAUDE.md §9).
+/// The numbers every change to the geometry is reported with (SPEC.md §7).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MapReport {
     /// Concepts in the map (tokens + anchors).
@@ -83,6 +83,9 @@ pub struct Manifold {
     pub w: Vec<f64>,
     /// Signed squared distances `n × n` (criterion units).
     pub d2: Vec<f64>,
+    /// Mean of each row of `d2` (Gower's `r_j`), computed once at training.
+    #[serde(default)]
+    pub d2_row_means: Vec<f64>,
     /// Huey's squared vector lengths `S_ii` (mass² of each concept).
     pub lengths: Vec<f64>,
     /// The Galileo space.
@@ -140,6 +143,7 @@ impl Manifold {
         let w = crate::hebb::train_events(wired.iter().map(Vec::as_slice), n, &config);
         let (d2, lengths) = space::squared_distances(&w, n, config.criterion_distance)?;
         let space = Space::from_squared(&d2, n, config.eigen_tolerance)?;
+        let d2_row_means = row_means(&d2, n);
         let points = space.points();
         let (real_axes, imaginary_axes, null_axes) = space.spectrum_counts();
         let report =
@@ -154,6 +158,7 @@ impl Manifold {
             anchors: anchors.iter().map(|a| a.to_string()).collect(),
             w,
             d2,
+            d2_row_means,
             lengths,
             space,
             points,
@@ -180,25 +185,37 @@ impl Manifold {
     pub fn phase_profile(&self, events: &[Event], rival: impl Fn(Token) -> u32) -> PhaseProfile {
         let last = events.iter().map(|e| e.slot).max().unwrap_or(0) as usize;
         let mut prof = PhaseProfile { agreement: vec![0.0; last + 1], drop: vec![0.0; last + 1] };
-        let mut history: Vec<(u32, Token)> = vec![(0, self.start())];
+        let mut history: Vec<(u32, Token)> = Vec::with_capacity(events.len() + 1);
+        history.push((0, self.start()));
         let mut scores = vec![0.0; self.n() + 1];
+        let (mut sum, mut sq) = (Vec::with_capacity(scores.len()), Vec::with_capacity(scores.len()));
         let groups: Vec<u32> = (0..self.tokens as Token).map(&rival).collect();
-        let mut sorted: Vec<&Event> = events.iter().collect();
-        sorted.sort_by_key(|e| e.slot);
+        // The best score per rival group, a flat table reset every slot.
+        let mut best = vec![f64::NEG_INFINITY; groups.iter().max().map_or(0, |&g| g as usize + 1)];
+        // Sensors emit events in scan order; sort (stably, by slot) only if not.
+        let owned: Vec<Event>;
+        let sorted: &[Event] = if events.is_sorted_by_key(|e| e.slot) {
+            events
+        } else {
+            let mut v = events.to_vec();
+            v.sort_by_key(|e| e.slot);
+            owned = v;
+            &owned
+        };
         let mut i = 0;
         while i < sorted.len() {
             let slot = sorted[i].slot;
             let j = i + sorted[i..].iter().take_while(|e| e.slot == slot).count();
-            self.phase.scores_at(&history, slot, self.config.order_decay, &mut scores);
-            let mut best: rustc_hash::FxHashMap<u32, f64> = rustc_hash::FxHashMap::default();
+            self.phase.scores_at_with_scratch(&history, slot, self.config.order_decay, &mut scores, &mut sum, &mut sq);
+            best.iter_mut().for_each(|b| *b = f64::NEG_INFINITY);
             for (t, &g) in groups.iter().enumerate() {
-                let b = best.entry(g).or_insert(f64::NEG_INFINITY);
+                let b = &mut best[g as usize];
                 *b = b.max(scores[t]);
             }
             for e in &sorted[i..j] {
                 let s = scores.get(e.token as usize).copied().unwrap_or(0.0);
                 prof.agreement[slot as usize] += s;
-                let top = groups.get(e.token as usize).and_then(|g| best.get(g)).copied().unwrap_or(s);
+                let top = groups.get(e.token as usize).map_or(s, |&g| best[g as usize]);
                 prof.drop[slot as usize] += (top - s).max(0.0);
             }
             history.extend(sorted[i..j].iter().map(|e| (e.slot, e.token)));
@@ -206,6 +223,11 @@ impl Manifold {
         }
         prof
     }
+}
+
+/// Mean of each row of an `n × n` matrix, summed left to right.
+pub fn row_means(d2: &[f64], n: usize) -> Vec<f64> {
+    (0..n).map(|j| d2[j * n..(j + 1) * n].iter().sum::<f64>() / n as f64).collect()
 }
 
 /// See [`Manifold::phase_profile`].
@@ -255,6 +277,84 @@ mod tests {
         assert!(m.w[b * n + 4] > 0.0 && m.w[b * n + 1] == 0.0);
         assert!(m.report.round_trip.passes(), "{:?}", m.report.round_trip);
         assert_eq!(m.report.real_axes + m.report.imaginary_axes + m.report.null_axes, n);
+    }
+
+    /// The phase readout as first written (a hash map of group bests, fresh
+    /// buffers and a rotation recomputed for every vote): the optimised
+    /// [`Manifold::phase_profile`] must match it bit for bit.
+    fn reference_profile(m: &Manifold, events: &[Event], rival: impl Fn(Token) -> u32) -> PhaseProfile {
+        let p = &m.phase;
+        let last = events.iter().map(|e| e.slot).max().unwrap_or(0) as usize;
+        let mut prof = PhaseProfile { agreement: vec![0.0; last + 1], drop: vec![0.0; last + 1] };
+        let mut history: Vec<(u32, Token)> = vec![(0, m.start())];
+        let mut scores = vec![0.0; m.n() + 1];
+        let groups: Vec<u32> = (0..m.tokens as Token).map(&rival).collect();
+        let mut sorted: Vec<&Event> = events.iter().collect();
+        sorted.sort_by_key(|e| e.slot);
+        let theta = |k: u32, g: u32| std::f64::consts::PI * k as f64 * g as f64 / p.reach.max(1) as f64;
+        let mut i = 0;
+        while i < sorted.len() {
+            let slot = sorted[i].slot;
+            let j = i + sorted[i..].iter().take_while(|e| e.slot == slot).count();
+            scores.iter_mut().for_each(|x| *x = 0.0);
+            let c = p.colors as usize;
+            let (mut sum, mut sq) = (vec![0.0f64; scores.len()], vec![0.0f64; scores.len()]);
+            for &(hs, a) in &history {
+                let a = a as usize;
+                if hs >= slot || slot - hs > p.reach || a + 1 >= p.start.len() {
+                    continue;
+                }
+                let gap = slot - hs;
+                let weight = m.config.order_decay.powi(gap as i32 - 1);
+                let back: Vec<(f64, f64)> = (0..p.colors).map(|k| (theta(k, gap).cos(), theta(k, gap).sin())).collect();
+                for k in p.start[a] as usize..p.start[a + 1] as usize {
+                    let z = &p.z[k * 2 * c..(k + 1) * 2 * c];
+                    let vote: f64 = back.iter().enumerate().map(|(q, &(cos, sin))| z[2 * q] as f64 * cos + z[2 * q + 1] as f64 * sin).sum();
+                    let t = p.target[k] as usize;
+                    if t < scores.len() {
+                        let v = weight * vote;
+                        sum[t] += v;
+                        sq[t] += v * v;
+                    }
+                }
+            }
+            for t in 0..scores.len() {
+                scores[t] = sum[t] + (sum[t] * sum[t] - sq[t]) / 2.0;
+            }
+            let mut best: rustc_hash::FxHashMap<u32, f64> = rustc_hash::FxHashMap::default();
+            for (t, &g) in groups.iter().enumerate() {
+                let b = best.entry(g).or_insert(f64::NEG_INFINITY);
+                *b = b.max(scores[t]);
+            }
+            for e in &sorted[i..j] {
+                let s = scores.get(e.token as usize).copied().unwrap_or(0.0);
+                prof.agreement[slot as usize] += s;
+                let top = groups.get(e.token as usize).and_then(|g| best.get(g)).copied().unwrap_or(s);
+                prof.drop[slot as usize] += (top - s).max(0.0);
+            }
+            history.extend(sorted[i..j].iter().map(|e| (e.slot, e.token)));
+            i = j;
+        }
+        prof
+    }
+
+    #[test]
+    fn the_optimised_phase_profile_is_bit_identical_to_the_reference() {
+        // Several events per slot, several rival groups, and unsorted input.
+        let ev = |token, slot: u32| Event { token, pos: [slot as i32, 0, 0], slot };
+        let sample = |shift: u32| -> Vec<Event> {
+            (1..=14u32).flat_map(|s| [ev((s * 3 + shift) % 12, s), ev((s * 5 + 1) % 12, s)]).collect()
+        };
+        let samples: Vec<Sample> = (0..9).map(|k| Sample { events: sample(k % 3), label: None }).collect();
+        let m = Manifold::train(Config::default(), 12, &["A", "B"], &samples).unwrap();
+        let rival = |t: Token| t % 4;
+        for probe in [sample(0), sample(1), sample(7), { let mut v = sample(2); v.reverse(); v }] {
+            let (a, b) = (m.phase_profile(&probe, rival), reference_profile(&m, &probe, rival));
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&a.agreement), bits(&b.agreement));
+            assert_eq!(bits(&a.drop), bits(&b.drop));
+        }
+        assert_eq!(m.d2_row_means, row_means(&m.d2, m.n()));
     }
 
     #[test]

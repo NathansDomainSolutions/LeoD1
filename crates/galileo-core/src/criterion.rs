@@ -3,7 +3,7 @@
 //! Two anchor concepts (`NORMAL_SINUS` / `ANOMALY` for ECG, `BENIGN` /
 //! `MALIGNANT` for imaging) sit in the map like any other concept. A new
 //! sample is **placed** in the space by Gower's (1968) out-of-sample rule
-//! for classical scaling, approved by Oscar (December 2026):
+//! for classical scaling (SPEC.md §10):
 //!
 //! 1. The sample is read as one more concept that fires at every position of
 //!    the sample (as a reference fires its anchor): its links `w_s` to the
@@ -192,8 +192,16 @@ pub fn sample_links(m: &Manifold, events: &[Event]) -> Vec<f64> {
 pub fn gower(m: &Manifold, delta2: &[f64]) -> Vec<f64> {
     let n = m.n();
     let pts = &m.points;
-    let b: Vec<f64> =
-        (0..n).map(|j| -0.5 * (delta2[j] - m.d2[j * n..(j + 1) * n].iter().sum::<f64>() / n as f64)).collect();
+    // Row means of the map's d², cached at training (recomputed only for a
+    // manifold deserialised without them).
+    let computed;
+    let means: &[f64] = if m.d2_row_means.len() == n {
+        &m.d2_row_means
+    } else {
+        computed = crate::manifold::row_means(&m.d2, n);
+        &computed
+    };
+    let b: Vec<f64> = (0..n).map(|j| -0.5 * (delta2[j] - means[j])).collect();
     let ev = &m.space.eigenvalues;
     let lam_max = ev.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
     let floor = m.config.eigen_tolerance * lam_max;

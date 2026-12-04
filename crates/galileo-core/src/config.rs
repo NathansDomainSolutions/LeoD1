@@ -1,7 +1,7 @@
 //! Every tunable of the manifold, in one validated [`Config`].
 //!
 //! Defaults are the values validated on the Delacroix language model
-//! (CLAUDE.md §12): tent radius 3, learning rate 0.005, the 0.005 activation
+//! (SPEC.md §7–§8): tent radius 3, learning rate 0.005, the 0.005 activation
 //! readout cut-off, phase reach 8 with 8 colors. An invalid configuration is
 //! reported as a [`ConfigError`]; nothing here panics.
 

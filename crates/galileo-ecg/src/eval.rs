@@ -10,7 +10,7 @@
 //!      there scores below what the baseline's phase predicts there). Slots
 //!      whose drop exceeds the most the baseline itself ever reached there
 //!      are where the order broke. A beat with any such slot is `ANOMALY`,
-//!      one with none `NORMAL_SINUS` (Oscar, December 2026); `decode()` of
+//!      one with none `NORMAL_SINUS` (SPEC.md §10); `decode()` of
 //!      the events in those slots projects them back onto the waveform.
 //!    * **Secondary: criterion-pair geometry (diagnostic).** The beat placed
 //!      in the map by Gower's rule, its raw signed `d²` to `NORMAL_SINUS` and

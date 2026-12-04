@@ -1,0 +1,24 @@
+[package]
+name = "leo-app"
+description = "Leo: the N = 1 ECG workstation on the galileo-signal Hebbian core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "leo"
+path = "src/main.rs"
+
+[lib]
+name = "leo_app"
+path = "src/lib.rs"
+
+[dependencies]
+galileo-core.workspace = true
+galileo-ecg.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

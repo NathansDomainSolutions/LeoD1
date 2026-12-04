@@ -4,8 +4,8 @@ The Delacroix non-Euclidean Hebbian core, without the text, applied to physiolog
 Raw data enters only through a `Sensor`, so the same manifold can take 1D signals (ECG, first), 2D
 patches (X-ray) or 3D voxels (CT/MRI).
 
-Forked from [Delacroix](https://github.com/NathansDomainSolutions/Delacroix) `claude/review-fixes`
-(551bf3b) with history. Mathematical conventions: [CLAUDE.md](CLAUDE.md) (§13 for this fork).
+Derived from [Delacroix](https://github.com/NathansDomainSolutions/Delacroix) (commit 551bf3b), with
+history. The mathematical invariants are specified in [SPEC.md](SPEC.md).
 
 ## Layout
 
@@ -13,13 +13,38 @@ Forked from [Delacroix](https://github.com/NathansDomainSolutions/Delacroix) `cl
 |---|---|
 | `galileo-core` | `Sensor` / `Event` interface, tent-kernel Hebbian links (R = 3, single pass), Huey diagonal + triangle rule + full-signature Torgerson space, phase channel (`START`, agreeing pairs), spreading activation (0.005 cut-off), `Manifold`, `CriterionPair` (Gower placement) |
 | `galileo-ecg` | Haar `Wavelet1DSensor` (encode/decode), synthetic ECG with injected PVC / missed beat / ST elevation / novel artifact, MIT-BIH WFDB loader (checksum-verified), N = 1 evaluation on synthetic and real records |
+| `leo-app` | **Leo**, the N = 1 ECG workstation (desktop GUI, below) |
 
 ```sh
-cargo test --release                                       # 43 tests; 2 open targets ignored
+cargo test --release --workspace                           # 53 tests; 2 open targets ignored
 cargo test --release -- --ignored                          # the open targets (currently failing)
 cargo run --release -p galileo-ecg --example n1_report     # the two-stage readout
 cargo run --release -p galileo-ecg --example mitdb_report -- 100 119   # real records (see below)
+cargo run --release -p leo-app --bin leo                   # the Leo workstation
 ```
+
+## Leo: the N = 1 ECG workstation
+
+`leo` opens `data/mitdb/119` if it is present, otherwise a synthetic N = 1 patient. Loading,
+single-pass training and parallel evaluation run on a background thread, so the UI stays responsive.
+
+- **Top bar:** open a WFDB record (`.hea`), run the synthetic patient, choose the lead, set the
+  baseline beat count (default 400), settings.
+- **Sidebar:** the record card (sampling rate, duration, lead, gain and baseline, checksum
+  verification), sensitivity and specificity, specificity by quarter of the strip, a per-label
+  breakdown, and a beat navigator filtered by all, flagged, or label.
+- **ECG strip and beat inspector:** the raw trace on a clinical grid (0.04 s / 0.1 mV and
+  0.2 s / 0.5 mV) with beat markers coloured by Leo's verdict and the annotation symbol. The
+  selected beat's 256-sample window is overlaid with the inverse-wavelet `decode()` of its flagged
+  slots, next to the per-slot destructive drop against the patient's ceiling.
+- **Non-Euclidean manifold:** the patient's Galileo space in 3-D on any three real (`1, 2, …`) or
+  imaginary (`i1, i2, …`) axes. Only linked tokens are shown, coloured by wavelet band; the selected
+  beat's tokens are lit and its phase-flagged tokens are red. The geometry inspector shows the axis
+  counts, warp, the round-trip check and the full eigenvalue spectrum.
+
+Phase readout performance: `Phase` caches its rotation table, `phase_profile` reuses its buffers and
+a flat per-group table, and MIT-BIH beats are read in parallel. Records 100, 119 and 213 evaluate in
+1.1, 1.1 and 1.4 s (from 2.5, 2.6 and 5.0 s) with identical verdicts.
 
 ## Two-stage readout
 
@@ -78,7 +103,7 @@ Phase verdict on patients 3, 7, 42 and 1000 (all checked by the tests):
   - Linking a beat to an anchor through the tokens they share made direct d² negative for every
     beat, and everything read `NORMAL_SINUS`.
 - To say anything, the geometry needs a link between a beat and the anchors, or a placement of only
-  the phase-flagged tokens rather than the whole beat. Both need Oscar's decision.
+  the phase-flagged tokens rather than the whole beat. Both are open design decisions.
 
 ## Real MIT-BIH records 100 and 119 (MLII)
 
@@ -118,13 +143,14 @@ What does not carry over from the synthetic data:
 - **200 beats is 3–4 minutes.** Its ceilings do not cover the rest of a 30-minute strip, and
   specificity falls in the last quarter.
 
-## Sensor calibration (Oscar, December 2026)
+## Sensor calibration
 
 Made after the uncalibrated run above (commit 3333f94):
 - **The window's mean is removed before the transform.** This is exactly the single DC coefficient
   of a full-depth Haar transform, so a DC offset makes no new tokens. `a4` keeps its tokens: P, T
   and the ST segment stay.
-- Bins run ±20 (was ±10), with the same steps in mV.
+- Bins run ±20 (was ±10), with the same steps in mV; since widened to ±24 so `a4` has headroom on
+  213 (verdicts unchanged on 100, 119 and 213).
 - The MIT-BIH baseline is the first 400 `N` beats (`mitdb::BASELINE`).
 
 Each change measured separately, all with a 400-beat baseline unless noted:
@@ -168,12 +194,11 @@ Record 208 (1586 N, 992 V, 373 F, 2 S, 2 Q) has only its header and annotations 
 ## Status of the pieces
 
 - Wavelet sensor: deterministic, exactly invertible Haar transform. Fixed quantization steps of 0.5,
-  0.4, 0.3, 0.25 and 0.25 mV for a4, d4, d3, d2 and d1, and bins of ±20. The window's mean is
+  0.4, 0.3, 0.25 and 0.25 mV for a4, d4, d3, d2 and d1, and bins of ±24. The window's mean is
   removed first. Synthetic normal beats' tokenized bands reconstruct within 0.21 mV.
   Finer steps let ordinary noise drop as deeply as any anomaly.
 - WFDB loader: header, format-212 and MIT `.atr` parsing are unit-tested on hand-built bytes and
   verified on the real records 100 and 119 (first value, checksum, PhysioNet's beat counts).
 - Fixed while forking: Huey's `lengths` used to return silent zeros when faer did not converge. With
   737 never-fired tokens this collapsed the ruler to 0 for some patients. Lengths are now computed
-  on the linked block, which is exact, and a failure is reported as an error. **The same silent
-  fallback is still in Delacroix's `space.rs`.**
+  on the linked block, which is exact, and a failure is reported as an error.

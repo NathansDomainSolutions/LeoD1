@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/galileo-core", "crates/galileo-ecg"]
+members = ["crates/galileo-core", "crates/galileo-ecg", "crates/leo-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,9 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 galileo-core = { path = "crates/galileo-core" }
+galileo-ecg = { path = "crates/galileo-ecg" }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.17"
 faer = { version = "0.24", default-features = false, features = ["std", "rayon"] }
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }

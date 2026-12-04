@@ -1,4 +1,4 @@
-//! The phase channel: order as Hebbian phase (Oscar's idea).
+//! The phase channel: order as Hebbian phase.
 //!
 //! Written for words in sentences; here the "sentence" is any sample a
 //! sensor scans (a beat window, an image raster), its "words" are the events
@@ -35,11 +35,23 @@
 //! Learning is Hebbian (co-firing adds to a link; nothing is fitted or
 //! back-propagated), and no score is divided by anything. The phase is its
 //! own type: it is never stored in, or combined with, the geometric
-//! imaginary axes of the Galileo space (CLAUDE.md §5).
+//! imaginary axes of the Galileo space (SPEC.md §5).
 
 use crate::sensor::{Event, Token};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+
+/// The `(gap, color) → (cos θ, sin θ)` table, built once on first use. A
+/// cache of [`Phase::theta`], not learned state: it is never serialised and
+/// never compared.
+#[derive(Clone, Debug, Default)]
+struct Turns(std::sync::OnceLock<Vec<(f64, f64)>>);
+
+impl PartialEq for Turns {
+    fn eq(&self, _: &Turns) -> bool {
+        true
+    }
+}
 
 /// Phase-coded order links between tokens, stored sparsely: for each
 /// source token, its targets with one complex value per color.
@@ -55,12 +67,26 @@ pub struct Phase {
     pub target: Vec<u32>,
     /// Per link, `colors` pairs `(re, im)`.
     pub z: Vec<f32>,
+    /// Rotation table for scoring (built from `reach` and `colors` on first use).
+    #[serde(skip)]
+    turns: Turns,
 }
 
 impl Phase {
     /// The angle of gap `g` for color `m`.
     fn theta(&self, m: u32, g: u32) -> f64 {
         std::f64::consts::PI * m as f64 * g as f64 / self.reach.max(1) as f64
+    }
+
+    /// `(cos θ_m(g), sin θ_m(g))` at index `g · colors + m`, for every gap
+    /// `0..=reach` and color: the same `f64` values [`Phase::theta`] gives,
+    /// computed once instead of per vote.
+    fn turns(&self) -> &[(f64, f64)] {
+        self.turns.0.get_or_init(|| {
+            (0..=self.reach)
+                .flat_map(|g| (0..self.colors).map(move |m| (self.theta(m, g).cos(), self.theta(m, g).sin())))
+                .collect()
+        })
     }
 
     /// Learn from samples given as `(slot, token)` lists (any order). Every
@@ -170,12 +196,32 @@ impl Phase {
     /// votes `v` with weight `fade^(g − 1)`, and votes that agree bind: the
     /// score is `Σ v_k + Σ_{k<l} v_k·v_l`. Nothing is divided.
     pub fn scores_at(&self, history: &[(u32, Token)], next: u32, fade: f64, out: &mut [f64]) {
+        let (mut sum, mut sq) = (Vec::new(), Vec::new());
+        self.scores_at_with_scratch(history, next, fade, out, &mut sum, &mut sq);
+    }
+
+    /// [`Phase::scores_at`] with caller-owned scratch buffers for the vote
+    /// sums and squared votes (resized to `out.len()` as needed), so a slot
+    /// loop allocates nothing. Same arithmetic, in the same order.
+    pub fn scores_at_with_scratch(
+        &self,
+        history: &[(u32, Token)],
+        next: u32,
+        fade: f64,
+        out: &mut [f64],
+        sum: &mut Vec<f64>,
+        sq: &mut Vec<f64>,
+    ) {
         out.iter_mut().for_each(|x| *x = 0.0);
         if self.is_empty() {
             return;
         }
         let c = self.colors as usize;
-        let (mut sum, mut sq) = (vec![0.0f64; out.len()], vec![0.0f64; out.len()]);
+        sum.clear();
+        sum.resize(out.len(), 0.0);
+        sq.clear();
+        sq.resize(out.len(), 0.0);
+        let turns = self.turns();
         for &(slot, a) in history {
             let a = a as usize;
             if slot >= next || next - slot > self.reach || a + 1 >= self.start.len() {
@@ -183,7 +229,7 @@ impl Phase {
             }
             let gap = next - slot;
             let weight = fade.powi(gap as i32 - 1);
-            let back: Vec<(f64, f64)> = (0..self.colors).map(|m| (self.theta(m, gap).cos(), self.theta(m, gap).sin())).collect();
+            let back = &turns[gap as usize * c..(gap as usize + 1) * c];
             for k in self.start[a] as usize..self.start[a + 1] as usize {
                 let z = &self.z[k * 2 * c..(k + 1) * 2 * c];
                 // Re(z · e^(−iθ)) = re·cos θ + im·sin θ.
