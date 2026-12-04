@@ -183,6 +183,13 @@ impl Manifold {
     ///
     /// Raw scores and differences; nothing is divided.
     pub fn phase_profile(&self, events: &[Event], rival: impl Fn(Token) -> u32) -> PhaseProfile {
+        self.phase_profile_with(&self.phase, events, rival)
+    }
+
+    /// [`Manifold::phase_profile`] read with another phase channel over the
+    /// same concepts (for example one relearned, in a fresh single pass,
+    /// from a later window of the subject's own beats).
+    pub fn phase_profile_with(&self, phase: &Phase, events: &[Event], rival: impl Fn(Token) -> u32) -> PhaseProfile {
         let last = events.iter().map(|e| e.slot).max().unwrap_or(0) as usize;
         let mut prof = PhaseProfile { agreement: vec![0.0; last + 1], drop: vec![0.0; last + 1] };
         let mut history: Vec<(u32, Token)> = Vec::with_capacity(events.len() + 1);
@@ -206,7 +213,7 @@ impl Manifold {
         while i < sorted.len() {
             let slot = sorted[i].slot;
             let j = i + sorted[i..].iter().take_while(|e| e.slot == slot).count();
-            self.phase.scores_at_with_scratch(&history, slot, self.config.order_decay, &mut scores, &mut sum, &mut sq);
+            phase.scores_at_with_scratch(&history, slot, self.config.order_decay, &mut scores, &mut sum, &mut sq);
             best.iter_mut().for_each(|b| *b = f64::NEG_INFINITY);
             for (t, &g) in groups.iter().enumerate() {
                 let b = &mut best[g as usize];
@@ -254,6 +261,30 @@ impl PhaseProfile {
             }
         }
         top
+    }
+
+    /// Rank-order ceiling: per slot, the `k`-th largest value the profiles
+    /// reached (`k = 1` is [`PhaseProfile::ceiling`]). A pure order
+    /// statistic: nothing is divided or rescaled. A single outlier among the
+    /// profiles cannot raise it while `k > 1`. With fewer than `k` values in
+    /// a slot, the smallest of them is used.
+    pub fn ceiling_rank<'a>(values: impl IntoIterator<Item = &'a [f64]>, k: usize) -> Vec<f64> {
+        let k = k.max(1);
+        // Per slot, the k largest so far, in descending order.
+        let mut top: Vec<Vec<f64>> = Vec::new();
+        for v in values {
+            if top.len() < v.len() {
+                top.resize_with(v.len(), || Vec::with_capacity(k + 1));
+            }
+            for (t, &x) in top.iter_mut().zip(v) {
+                if t.len() < k || x > t[t.len() - 1] {
+                    let at = t.partition_point(|&y| y >= x);
+                    t.insert(at, x);
+                    t.truncate(k);
+                }
+            }
+        }
+        top.into_iter().map(|t| t.last().copied().unwrap_or(f64::NEG_INFINITY)).collect()
     }
 }
 
@@ -369,5 +400,19 @@ mod tests {
         assert!(swapped.agreement[3] < same.agreement[3] && swapped.agreement[4] < same.agreement[4]);
         assert!(swapped.drop[3] > 0.0 && swapped.drop[4] > 0.0, "{:?}", swapped.drop);
         assert_eq!(PhaseProfile::ceiling([same.drop.as_slice(), swapped.drop.as_slice()]), swapped.drop);
+    }
+
+    #[test]
+    fn the_rank_ceiling_is_an_order_statistic() {
+        let rows: Vec<Vec<f64>> = vec![vec![0.0, 5.0, 1.0], vec![0.0, 9.0], vec![0.0, 1.0, 7.0], vec![0.0, 3.0, 2.0]];
+        let it = || rows.iter().map(Vec::as_slice);
+        assert_eq!(PhaseProfile::ceiling_rank(it(), 1), PhaseProfile::ceiling(it()));
+        assert_eq!(PhaseProfile::ceiling_rank(it(), 2), vec![0.0, 5.0, 2.0]);
+        assert_eq!(PhaseProfile::ceiling_rank(it(), 3), vec![0.0, 3.0, 1.0]);
+        assert_eq!(PhaseProfile::ceiling_rank(it(), 9), vec![0.0, 1.0, 1.0], "fewer than k: the smallest");
+        // One outlier cannot lift a k = 2 ceiling.
+        let mut spiked = rows.clone();
+        spiked.push(vec![0.0, 1e12, 0.0]);
+        assert_eq!(PhaseProfile::ceiling_rank(spiked.iter().map(Vec::as_slice), 2)[1], 9.0);
     }
 }

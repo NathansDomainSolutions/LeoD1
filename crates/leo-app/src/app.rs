@@ -4,7 +4,7 @@
 use crate::session::{self, BeatDetail, Session, Source};
 use crate::view::Camera;
 use crate::worker::{Event, Worker};
-use galileo_ecg::mitdb::BASELINE;
+use galileo_ecg::mitdb::{Options, BASELINE};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -74,6 +74,8 @@ pub struct AppState {
     pub baseline: usize,
     /// Lead for the next evaluation of a WFDB record.
     pub channel: usize,
+    /// Reading options for the next evaluation.
+    pub options: Options,
     /// The centre tab.
     pub tab: Tab,
     /// The navigator's filter.
@@ -114,6 +116,7 @@ impl AppState {
             status: "Ready".into(),
             baseline: BASELINE,
             channel: 0,
+            options: Options::default(),
             tab: Tab::Strip,
             filter: Filter::All,
             selected: None,
@@ -154,18 +157,18 @@ impl AppState {
 
     /// Generate and evaluate the synthetic N = 1 patient.
     pub fn start_synthetic(&mut self) -> bool {
-        let baseline = self.baseline;
+        let (baseline, opts) = (self.baseline, self.options.clone());
         self.start(
             "Running the synthetic N = 1 patient".into(),
-            Box::new(move |p| session::run_synthetic(1, 2, baseline, p)),
+            Box::new(move |p| session::run_synthetic(1, 2, baseline, &opts, p)),
         )
     }
 
     /// Load and evaluate a WFDB record (`.hea` path or base) on the current lead.
     pub fn start_wfdb(&mut self, path: &Path) -> bool {
-        let (path, channel, baseline) = (path.to_path_buf(), self.channel, self.baseline);
+        let (path, channel, baseline, opts) = (path.to_path_buf(), self.channel, self.baseline, self.options.clone());
         let name = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-        self.start(format!("Loading record {name}"), Box::new(move |p| session::load_wfdb(&path, channel, baseline, p)))
+        self.start(format!("Loading record {name}"), Box::new(move |p| session::load_wfdb(&path, channel, baseline, &opts, p)))
     }
 
     /// Evaluate the current source again (new lead or baseline).

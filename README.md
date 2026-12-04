@@ -16,10 +16,11 @@ history. The mathematical invariants are specified in [SPEC.md](SPEC.md).
 | `leo-app` | **Leo**, the N = 1 ECG workstation (desktop GUI, below) |
 
 ```sh
-cargo test --release --workspace                           # 53 tests; 2 open targets ignored
+cargo test --release --workspace                           # 58 tests; 2 open targets ignored
 cargo test --release -- --ignored                          # the open targets (currently failing)
 cargo run --release -p galileo-ecg --example n1_report     # the two-stage readout
 cargo run --release -p galileo-ecg --example mitdb_report -- 100 119   # real records (see below)
+cargo run --release -p galileo-ecg --example benchmark     # reading options on 100, 119, 208, 213 + synthetic
 cargo run --release -p leo-app --bin leo                   # the Leo workstation
 ```
 
@@ -189,7 +190,67 @@ Sensitivity is 84.5% (420/497) and specificity 76.3% (1707/2238). Specificity fa
 by quarter: 91.1%, 77.5%, 73.4% and 63.1%. The patient's normal beats drift away from the first five
 minutes. Fusion beats, half normal and half ventricular by definition, are the hardest anomaly.
 
-Record 208 (1586 N, 992 V, 373 F, 2 S, 2 Q) has only its header and annotations downloaded.
+Record 208 (1586 N, 992 V, 373 F, 2 S, 2 Q; checksum-verified): sensitivity 92.9%, specificity
+91.3%, V 774/776, F 210/281.
+
+## Reading options (400 N baseline)
+
+`mitdb::Options` adds three refinements. Each is strictly causal and uses only order statistics and
+fixed constants: nothing is divided by, or rescaled with, anything taken from the data. The
+default is still the original reading (largest baseline drop, no RR token, no adaptation): every
+option trades specificity for sensitivity on real records, so none is switched on by default.
+`leo` exposes all three under Settings; `benchmark` and `mitdb_report` (`GALILEO_RANK`,
+`GALILEO_RR=1`, `GALILEO_ADAPT=grow:200`) reproduce the numbers.
+
+- **Rank-order ceiling (`rank = k`):** per slot, the k-th largest baseline drop instead of the
+  largest.
+- **RR-interval token (`rr`):** the interval since the previous annotated R peak, in fixed 40 ms
+  bins over 200–2000 ms, fires in slot 1 as its own rival group.
+- **Drift adaptation (`adapt`):** only beats Leo itself passed as `NORMAL_SINUS` (never the
+  annotations) are used. `Grow` keeps the baseline and adds every passed beat; every 200 beats
+  the phase channel is relearned from that set in one fresh Hebbian pass, with its in-sample
+  ceiling. Each block of beats is read with a model built only from beats before it (tested).
+
+| Record | Reading | Sens. | Spec. | V | A | F | Spec. Q1 / Q2 / Q3 / Q4 |
+|---|---|---|---|---|---|---|---|
+| 100 | original | 76.7 | 89.9 | 1/1 | 22/29 | — | 90.7 / 94.1 / 90.0 / 84.7 |
+| 100 | rank 2 | 90.0 | 83.8 | 1/1 | 26/29 | — | 84.1 / 90.2 / 83.3 / 77.5 |
+| 100 | RR | **100** | 84.6 | 1/1 | **29/29** | — | 80.4 / 91.5 / 88.0 / 78.3 |
+| 100 | grow | 66.7 | 90.3 | 1/1 | 19/29 | — | 90.7 / 94.1 / 90.4 / 86.0 |
+| 119 | original | 100 | 94.4 | 323/323 | — | — | 96.9 / 98.6 / 91.3 / 90.8 |
+| 119 | rank 2 | 100 | 87.0 | 323/323 | — | — | 93.7 / 92.0 / 80.8 / 81.3 |
+| 119 | RR | 100 | 89.5 | 323/323 | — | — | 96.9 / 98.3 / 81.5 / 81.3 |
+| 119 | grow | 100 | 94.2 | 323/323 | — | — | 97.2 / 98.3 / 90.6 / 90.8 |
+| 208 | original | 92.9 | 91.3 | 774/776 | — | 210/281 | 97.6 / 89.6 / 86.5 / 91.5 |
+| 208 | rank 2 | 94.2 | 86.9 | 774/776 | — | 223/281 | 96.3 / 84.2 / 80.1 / 87.1 |
+| 208 | RR | 92.9 | 91.2 | 774/776 | — | 210/281 | 97.6 / 89.6 / 86.5 / 91.2 |
+| 208 | grow | 92.9 | 90.9 | 774/776 | — | 210/281 | 97.6 / 89.2 / 86.9 / 89.8 |
+| 213 | original | 84.5 | 76.3 | 197/198 | 23/24 | 197/272 | 91.1 / 77.5 / 73.4 / 63.1 |
+| 213 | rank 2 | 86.3 | 64.6 | 197/198 | 24/24 | 205/272 | 83.4 / 66.6 / 59.6 / 48.7 |
+| 213 | RR | 84.5 | 76.5 | 197/198 | 23/24 | 197/272 | 91.1 / 77.7 / 73.6 / 63.4 |
+| 213 | grow | 84.3 | **78.6** | 197/198 | 23/24 | 196/272 | 91.1 / 77.7 / 76.6 / **68.8** |
+
+Synthetic N = 1 patient (patient 1, seed 2, 30 per kind, 150 normal), 400 N baseline:
+
+| Reading | PVC | Missed | ST↑ | Novel | N passed |
+|---|---|---|---|---|---|
+| original | 30/30 | **0/30** | 30/30 | 30/30 | 149/150 |
+| rank 2 | 30/30 | **30/30** | 30/30 | 30/30 | 146/150 |
+| rank 3 | 30/30 | 30/30 | 30/30 | 30/30 | 142/150 |
+| RR, grow | as original | | | | |
+
+Findings:
+- **Missed beats at 400 N are a ceiling problem.** One baseline beat's drop in the QRS slots is as
+  deep as an absent QRS. The second-largest drop recovers all 30 missed beats; on real records the
+  same change costs 4–12 points of specificity (rank 2) and more for larger k (rank 9: 29–58%).
+- **The RR token is what A beats needed on 100** (22 → 29 of 29) at 5 points of specificity. On
+  213 and 208 it changes almost nothing: their A and F beats already differ in morphology.
+- **Following only beats Leo passed is censored data.** Passed beats have drops at or below the
+  current ceiling, so a ceiling taken over a rolling window of them can only fall. Measured
+  (`Adapt::Ceiling`, `Adapt::Phase`, kept for comparison): 213 specificity 54.6% and 60.3%, Q4 34.6%
+  and 42.3%. Keeping the baseline and adding passed beats (`Grow`) avoids the ratchet: 213 Q4
+  63.1 → 68.8%, specificity 76.3 → 78.6%, with 1 F beat fewer. It helps, but it does not remove
+  the drift.
 
 ## Status of the pieces
 

@@ -3,9 +3,9 @@
 //! ([`load_wfdb`], [`run_synthetic`]); read-only afterwards.
 
 use galileo_core::{Config, Manifold, Sensor, Token};
-use galileo_ecg::mitdb::{evaluate_full, heatmap_for_beat, BeatRead, RecordEval, NORMAL};
-use galileo_ecg::synth::{Kind, Patient, Rng, LEN, R_AT};
-use galileo_ecg::wfdb::{is_beat, symbol, Channel, Record};
+use galileo_ecg::mitdb::{evaluate_full, heatmap_for_beat, BeatRead, Options, RecordEval, NORMAL};
+use galileo_ecg::synth::Kind;
+use galileo_ecg::wfdb::{is_beat, symbol, Record};
 use galileo_ecg::Wavelet1DSensor;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -127,7 +127,7 @@ pub fn sensor() -> Wavelet1DSensor {
 
 /// Read a WFDB record (`path` may name the `.hea` or the base) and evaluate
 /// lead `channel` against its first `baseline` `N` beats.
-pub fn load_wfdb(path: &Path, channel: usize, baseline: usize, progress: &dyn Fn(f32, &str)) -> Result<Session, String> {
+pub fn load_wfdb(path: &Path, channel: usize, baseline: usize, opts: &Options, progress: &dyn Fn(f32, &str)) -> Result<Session, String> {
     let base = path.with_extension("");
     let name = base.file_name().map_or_else(|| "record".into(), |s| s.to_string_lossy().into_owned());
     progress(0.0, &format!("Reading WFDB record {name}"));
@@ -139,68 +139,29 @@ pub fn load_wfdb(path: &Path, channel: usize, baseline: usize, progress: &dyn Fn
         return Err(format!("Record {name} has no beat annotations (.atr); Leo needs R-peak positions"));
     }
     let verified = record.channels.iter().any(|c| c.checksum.is_some() || c.initial.is_some());
-    build(format!("MIT-BIH {name}"), Source::Wfdb(base), record, channel, baseline, verified, BTreeMap::new(), progress)
+    build(format!("MIT-BIH {name}"), Source::Wfdb(base), record, channel, baseline, opts, verified, BTreeMap::new(), progress)
 }
 
-/// Annotation codes for the synthetic patient's beat kinds (codes in WFDB's
-/// beat range, with their own display names).
+/// Annotation code of a synthetic beat kind.
 pub fn synthetic_code(kind: Kind) -> u8 {
-    match kind {
-        Kind::Normal => NORMAL,
-        Kind::Pvc => 5,
-        Kind::Missed => 13,
-        Kind::StElevation => 11,
-        Kind::Novel => 10,
-    }
+    galileo_ecg::synth::code(kind)
 }
 
-/// The synthetic patient as a continuous strip at 250 Hz: `baseline`
-/// normal beats, then `held_out` beats of each anomaly kind and
-/// `5 × held_out` normal beats, shuffled (deterministically). Each beat is
-/// one generated window, so every window the pipeline cuts is exactly a
-/// generated beat.
+/// The synthetic patient as a continuous strip (see [`galileo_ecg::synth::record`]).
 pub fn synthetic_record(patient: u64, seed: u64, baseline: usize, held_out: usize) -> Record {
-    let p = Patient::new(patient);
-    let mut rng = Rng::new(seed);
-    let mut order = Rng::new(seed ^ 0x5EED);
-    let mut kinds = vec![Kind::Normal; baseline];
-    let mut tail: Vec<Kind> = [Kind::Pvc, Kind::Missed, Kind::StElevation, Kind::Novel]
-        .iter()
-        .flat_map(|&k| std::iter::repeat_n(k, held_out))
-        .chain(std::iter::repeat_n(Kind::Normal, 5 * held_out))
-        .collect();
-    for i in (1..tail.len()).rev() {
-        let j = ((order.uniform() * (i + 1) as f64) as usize).min(i);
-        tail.swap(i, j);
-    }
-    kinds.extend(tail);
-    let mut signal = Vec::with_capacity(kinds.len() * LEN + 2);
-    let mut annotations = Vec::with_capacity(kinds.len());
-    for (k, &kind) in kinds.iter().enumerate() {
-        signal.extend(p.beat(&mut rng, kind).signal);
-        annotations.push((k * LEN + R_AT, synthetic_code(kind)));
-    }
-    // One sample past the last window, for the interpolating window cutter.
-    let last = signal.last().copied().unwrap_or(0.0);
-    signal.extend([last, last]);
-    let channel = Channel { gain: 200.0, baseline: 0, name: "Synthetic II".into(), initial: None, checksum: None };
-    Record { fs: galileo_ecg::synth::FS, channels: vec![channel], signals: vec![signal], annotations }
+    galileo_ecg::synth::record(patient, seed, baseline, held_out)
 }
 
 /// Generate and evaluate the synthetic N = 1 patient.
-pub fn run_synthetic(patient: u64, seed: u64, baseline: usize, progress: &dyn Fn(f32, &str)) -> Result<Session, String> {
+pub fn run_synthetic(patient: u64, seed: u64, baseline: usize, opts: &Options, progress: &dyn Fn(f32, &str)) -> Result<Session, String> {
     progress(0.0, "Generating the synthetic N = 1 patient");
     let record = synthetic_record(patient, seed, baseline, 30);
-    let names: BTreeMap<u8, String> = [
-        (synthetic_code(Kind::Missed), "Missed"),
-        (synthetic_code(Kind::StElevation), "ST↑"),
-        (synthetic_code(Kind::Novel), "Novel"),
-    ]
-    .into_iter()
-    .map(|(c, s)| (c, s.to_string()))
-    .collect();
+    let names: BTreeMap<u8, String> = [Kind::Missed, Kind::StElevation, Kind::Novel]
+        .into_iter()
+        .filter_map(|k| galileo_ecg::synth::code_name(synthetic_code(k)).map(|n| (synthetic_code(k), n.to_string())))
+        .collect();
     let source = Source::Synthetic { patient, seed };
-    build(format!("Synthetic N=1 · patient {patient}"), source, record, 0, baseline, false, names, progress)
+    build(format!("Synthetic N=1 · patient {patient}"), source, record, 0, baseline, opts, false, names, progress)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -210,13 +171,14 @@ fn build(
     record: Record,
     channel: usize,
     baseline: usize,
+    opts: &Options,
     checksum_verified: bool,
     names: BTreeMap<u8, String>,
     progress: &dyn Fn(f32, &str),
 ) -> Result<Session, String> {
     let started = std::time::Instant::now();
     let sensor = sensor();
-    let (eval, manifold) = evaluate_full(&record, channel, &sensor, Config::default(), baseline, progress);
+    let (eval, manifold) = evaluate_full(&record, channel, &sensor, Config::default(), baseline, opts, progress);
     if eval.beats.is_empty() {
         return Err(format!("{name}: no beats left after a baseline of {baseline} N beats"));
     }

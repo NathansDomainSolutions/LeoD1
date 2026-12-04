@@ -203,6 +203,61 @@ impl Patient {
     }
 }
 
+/// The WFDB beat code a synthetic kind is annotated with (codes in WFDB's
+/// beat range; [`code_name`] gives their display names).
+pub fn code(kind: Kind) -> u8 {
+    match kind {
+        Kind::Normal => 1,
+        Kind::Pvc => 5,
+        Kind::Missed => 13,
+        Kind::StElevation => 11,
+        Kind::Novel => 10,
+    }
+}
+
+/// Display name of a synthetic code that differs from MIT's symbol.
+pub fn code_name(code: u8) -> Option<&'static str> {
+    match code {
+        13 => Some("Missed"),
+        11 => Some("ST↑"),
+        10 => Some("Novel"),
+        _ => None,
+    }
+}
+
+/// The patient as a continuous strip at [`FS`]: `baseline` normal beats,
+/// then `held_out` beats of each anomaly kind and `5 × held_out` normal
+/// beats, shuffled (deterministically). Each beat is one generated window
+/// with its R annotated, so every window the MIT-BIH pipeline cuts is
+/// exactly a generated beat.
+pub fn record(patient: u64, seed: u64, baseline: usize, held_out: usize) -> crate::wfdb::Record {
+    let p = Patient::new(patient);
+    let mut rng = Rng::new(seed);
+    let mut order = Rng::new(seed ^ 0x5EED);
+    let mut kinds = vec![Kind::Normal; baseline];
+    let mut tail: Vec<Kind> = [Kind::Pvc, Kind::Missed, Kind::StElevation, Kind::Novel]
+        .iter()
+        .flat_map(|&k| std::iter::repeat_n(k, held_out))
+        .chain(std::iter::repeat_n(Kind::Normal, 5 * held_out))
+        .collect();
+    for i in (1..tail.len()).rev() {
+        let j = ((order.uniform() * (i + 1) as f64) as usize).min(i);
+        tail.swap(i, j);
+    }
+    kinds.extend(tail);
+    let mut signal = Vec::with_capacity(kinds.len() * LEN + 2);
+    let mut annotations = Vec::with_capacity(kinds.len());
+    for (k, &kind) in kinds.iter().enumerate() {
+        signal.extend(p.beat(&mut rng, kind).signal);
+        annotations.push((k * LEN + R_AT, code(kind)));
+    }
+    // One sample past the last window, for the interpolating window cutter.
+    let last = signal.last().copied().unwrap_or(0.0);
+    signal.extend([last, last]);
+    let channel = crate::wfdb::Channel { gain: 200.0, baseline: 0, name: "Synthetic II".into(), initial: None, checksum: None };
+    crate::wfdb::Record { fs: FS, channels: vec![channel], signals: vec![signal], annotations }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

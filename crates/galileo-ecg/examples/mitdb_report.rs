@@ -5,7 +5,7 @@
 //! `cargo run --release -p galileo-ecg --example mitdb_report -- 100 119`.
 
 use galileo_core::Config;
-use galileo_ecg::mitdb::{evaluate, BASELINE, NORMAL};
+use galileo_ecg::mitdb::{evaluate_full, Adapt, Options, BASELINE};
 use galileo_ecg::wfdb::{is_beat, symbol, Record};
 use galileo_ecg::Wavelet1DSensor;
 use std::collections::BTreeMap;
@@ -26,6 +26,23 @@ fn main() {
     if let Ok(v) = std::env::var("GALILEO_BINS") {
         sensor.bins = v.parse().expect("bins");
     }
+    // Reading options: GALILEO_RANK=k, GALILEO_RR=1, GALILEO_ADAPT=ceiling:400 or phase:400:50.
+    let mut opts = Options::default();
+    if let Ok(v) = std::env::var("GALILEO_RANK") {
+        opts.rank = v.parse().expect("rank");
+    }
+    if let Ok(v) = std::env::var("GALILEO_RR") {
+        opts.rr = (v == "1").then(Default::default);
+    }
+    if let Ok(v) = std::env::var("GALILEO_ADAPT") {
+        let f: Vec<usize> = v.split(':').skip(1).map(|x| x.parse().expect("number")).collect();
+        opts.adapt = match v.split(':').next() {
+            Some("ceiling") => Adapt::Ceiling { window: f[0] },
+            Some("phase") => Adapt::Phase { window: f[0], every: f[1] },
+            _ => Adapt::Off,
+        };
+    }
+    println!("options {opts:?}");
     for name in records {
         let rec = match Record::open(&Path::new("data/mitdb").join(&name)) {
             Ok(r) => r,
@@ -51,7 +68,7 @@ fn main() {
             rec.channels[0].baseline
         );
         println!("        {}: {lo:.3} .. {hi:.3} mV   beat annotations {counts:?}", rec.channels[0].name);
-        let e = evaluate(&rec, 0, &sensor, Config::default(), baseline);
+        let (e, _) = evaluate_full(&rec, 0, &sensor, Config::default(), baseline, &opts, &|_, _| {});
         // GALILEO_DUMP=dir writes every beat's verdict (sample, code, flagged slots) to dir/<rec>.txt.
         if let Ok(dir) = std::env::var("GALILEO_DUMP") {
             let lines: Vec<String> = e.beats.iter().map(|b| format!("{} {} {:?}", b.sample, b.code, b.flagged)).collect();
@@ -96,12 +113,7 @@ fn main() {
             e.skipped
         );
         // Does specificity drift across the strip?
-        let n_beats: Vec<_> = e.beats.iter().filter(|r| r.code == NORMAL).collect();
-        let q = n_beats.len().div_ceil(4).max(1);
-        let quarters: Vec<String> = n_beats
-            .chunks(q)
-            .map(|c| format!("{:.1}%", pct(c.iter().filter(|r| r.flagged.is_empty()).count(), c.len())))
-            .collect();
+        let quarters: Vec<String> = e.quarter_specificity().iter().map(|&(a, b)| format!("{:.1}%", pct(a, b))).collect();
         println!("  specificity by quarter of the remaining strip: {}\n", quarters.join(", "));
     }
 }

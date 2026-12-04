@@ -21,6 +21,24 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
             ui.add(egui::DragValue::new(&mut st.baseline).range(20..=5000).speed(5));
         });
         theme::note(ui, "The patient's first N normal beats train the manifold in one unlabelled Hebbian pass; every later beat is read against them.");
+        theme::section(ui, "Reading options (benchmarked; see README)");
+        ui.horizontal(|ui| {
+            ui.label("Ceiling rank k");
+            ui.add(egui::DragValue::new(&mut st.options.rank).range(1..=20));
+        });
+        theme::note(ui, "Per slot, the k-th largest baseline drop (k = 1: the largest). k = 2 recovers synthetic missed beats at a 400-beat baseline but lowers specificity on real records.");
+        let mut rr = st.options.rr.is_some();
+        if ui.checkbox(&mut rr, "RR-interval token (40 ms bins, 200–2000 ms, slot 1)").changed() {
+            st.options.rr = rr.then(Default::default);
+        }
+        let grow = matches!(st.options.adapt, galileo_ecg::mitdb::Adapt::Grow { .. });
+        let mut on = grow;
+        if ui.checkbox(&mut on, "Follow drift: relearn from baseline + passed beats every 200 beats (causal)").changed() {
+            st.options.adapt = if on { galileo_ecg::mitdb::Adapt::Grow { every: 200 } } else { galileo_ecg::mitdb::Adapt::Off };
+        }
+        if ui.button("Original reading").on_hover_text("k = 1, no RR token, no adaptation").clicked() {
+            st.options = galileo_ecg::mitdb::Options::original();
+        }
         let busy = st.worker.busy();
         if ui.add_enabled(!busy, egui::Button::new("Re-evaluate with these settings")).clicked() {
             st.rerun();

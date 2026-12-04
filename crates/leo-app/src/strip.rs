@@ -383,7 +383,7 @@ fn drops(ui: &egui::Ui, outer: Rect, resp: &egui::Response, s: &Session, b: &gal
     let rect = Rect::from_min_max(outer.min + Vec2::new(34.0, 38.0), outer.max - Vec2::new(4.0, 16.0));
     p.rect_filled(rect, 0.0, theme::CANVAS);
     let slots = s.sensor.slots();
-    let ceil = |k: usize| s.eval.ceiling.get(k).copied().unwrap_or(0.0);
+    let ceil = |k: usize| b.ceiling.get(k).copied().unwrap_or(0.0);
     let drop = |k: usize| b.drop.get(k).copied().unwrap_or(0.0);
     let top = (1..=slots).map(|k| lg(drop(k)).max(lg(ceil(k)))).fold(1.0f64, f64::max).ceil();
     let y = |v: f64| rect.bottom() - (v / top) as f32 * rect.height();
