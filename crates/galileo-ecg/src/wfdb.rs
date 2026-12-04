@@ -1,4 +1,4 @@
-//! MIT-BIH Arrhythmia (PhysioNet WFDB) loader — a **stub**.
+//! MIT-BIH Arrhythmia (PhysioNet WFDB) loader.
 //!
 //! Reads what the MIT-BIH records use: the `.hea` header, format-212 `.dat`
 //! signals and MIT-format `.atr` beat annotations, then cuts R-aligned beat
@@ -6,10 +6,13 @@
 //! 360 Hz; the windows are resampled to the sensor's 250 Hz grid by linear
 //! interpolation (a fixed resampling, not a normalisation).
 //!
-//! Status: the byte formats are unit-tested on hand-built bytes; it has not
-//! yet been run against the real database. Download a record (for example
-//! `100.hea`, `100.dat`, `100.atr` from physionet.org/content/mitdb) and call
-//! [`Record::open`].
+//! Samples are converted to millivolts with the header's own gain and
+//! baseline, `(adc − baseline) / gain`: physical units, nothing taken from
+//! the data. [`Record::open`] checks every channel against the header's
+//! first value and 16-bit checksum, so a decoding error cannot pass
+//! silently. Checked on the real records 100 and 119 (`data/mitdb/`,
+//! downloaded from physionet.org/files/mitdb/1.0.0/; see
+//! `examples/mitdb_report.rs`).
 
 use std::path::Path;
 use thiserror::Error;
@@ -26,6 +29,18 @@ pub enum WfdbError {
     /// A signal format other than 212.
     #[error("unsupported signal format {0} (only 212)")]
     Format(u32),
+    /// The decoded samples disagree with the header's first value or checksum.
+    #[error("channel {channel}: {what} (header {expected}, decoded {got})")]
+    Check {
+        /// Channel index.
+        channel: usize,
+        /// Which check.
+        what: &'static str,
+        /// The header's value.
+        expected: i64,
+        /// The decoded value.
+        got: i64,
+    },
 }
 
 /// One channel's header line.
@@ -37,6 +52,10 @@ pub struct Channel {
     pub baseline: i32,
     /// Lead name (e.g. `MLII`).
     pub name: String,
+    /// The first sample's ADC value, if the header gives it.
+    pub initial: Option<i32>,
+    /// 16-bit checksum of all samples, if the header gives it.
+    pub checksum: Option<i16>,
 }
 
 /// A record: channels in mV and beat annotations.
@@ -69,12 +88,28 @@ pub fn parse_header(text: &str) -> Result<(f64, usize, Vec<Channel>), WfdbError>
         if format != 212 {
             return Err(WfdbError::Format(format));
         }
+        // `gain(baseline)/units`; without an explicit baseline it is the ADC zero.
         let gain_field = f.get(2).copied().unwrap_or("200");
         let gain = gain_field.split(['(', '/']).next().and_then(|x| x.parse().ok()).unwrap_or(200.0);
-        let baseline = f.get(4).and_then(|x| x.parse().ok()).unwrap_or(0);
-        channels.push(Channel { gain, baseline, name: f.get(8).unwrap_or(&"").to_string() });
+        let explicit = gain_field.split_once('(').and_then(|(_, b)| b.split(')').next()).and_then(|b| b.parse().ok());
+        let baseline = explicit.or_else(|| f.get(4).and_then(|x| x.parse().ok())).unwrap_or(0);
+        let initial = f.get(5).and_then(|x| x.parse().ok());
+        let checksum = f.get(6).and_then(|x| x.parse::<i32>().ok()).map(|c| c as i16);
+        channels.push(Channel { gain, baseline, name: f.get(8).unwrap_or(&"").to_string(), initial, checksum });
     }
     Ok((fs, samples, channels))
+}
+
+/// The MIT annotation code's symbol (`N`, `V`, `A`, …; `?` if unknown).
+pub fn symbol(code: u8) -> char {
+    // Index = code; codes 15 and 17 are unused.
+    const S: &[u8] = b" NLRaVFJASEj/Q~?|?sT*D\"=pB^t+u?![]en@xf()r";
+    S.get(code as usize).map_or('?', |&b| b as char)
+}
+
+/// Is the code a beat label (WFDB's `isqrs`)?
+pub fn is_beat(code: u8) -> bool {
+    matches!(code, 1..=13 | 25 | 30 | 34 | 35 | 38 | 41)
 }
 
 /// Decode format-212 bytes (two 12-bit two's-complement samples per three
@@ -128,11 +163,29 @@ impl Record {
     pub fn open(base: &Path) -> Result<Record, WfdbError> {
         let with = |ext: &str| base.with_extension(ext);
         let (fs, samples, channels) = parse_header(&std::fs::read_to_string(with("hea"))?)?;
-        let raw = decode_212(&std::fs::read(with("dat"))?, channels.len());
+        let mut raw = decode_212(&std::fs::read(with("dat"))?, channels.len());
+        for (c, (s, ch)) in raw.iter_mut().zip(&channels).enumerate() {
+            s.truncate(samples);
+            let check = |what, expected: i64, got: i64| {
+                if expected == got {
+                    Ok(())
+                } else {
+                    Err(WfdbError::Check { channel: c, what, expected, got })
+                }
+            };
+            check("sample count", samples as i64, s.len() as i64)?;
+            if let Some(v) = ch.initial {
+                check("first value", v as i64, s.first().copied().unwrap_or(0) as i64)?;
+            }
+            if let Some(sum) = ch.checksum {
+                let got = s.iter().fold(0i16, |a, &v| a.wrapping_add(v as i16));
+                check("checksum", sum as i64, got as i64)?;
+            }
+        }
         let signals = raw
             .iter()
             .zip(&channels)
-            .map(|(s, c)| s.iter().take(samples).map(|&v| (v - c.baseline) as f64 / c.gain).collect())
+            .map(|(s, c)| s.iter().map(|&v| (v - c.baseline) as f64 / c.gain).collect())
             .collect();
         let annotations = std::fs::read(with("atr")).map(|b| decode_annotations(&b)).unwrap_or_default();
         Ok(Record { fs, channels, signals, annotations })
@@ -187,5 +240,13 @@ mod tests {
         let (fs, n, ch) = parse_header(h).unwrap();
         assert_eq!((fs, n, ch.len(), ch[0].gain, ch[0].baseline), (360.0, 650000, 2, 200.0, 1024));
         assert_eq!(ch[1].name, "V5");
+        assert_eq!((ch[0].initial, ch[0].checksum), (Some(995), Some(-22131)));
+    }
+
+    #[test]
+    fn symbols_and_beat_codes() {
+        let s: String = [1, 2, 5, 6, 8, 12, 13, 14, 28, 34, 38, 41].iter().map(|&c| symbol(c)).collect();
+        assert_eq!(s, "NLVFA/Q~+efr");
+        assert!(is_beat(1) && is_beat(5) && is_beat(8) && !is_beat(14) && !is_beat(28));
     }
 }

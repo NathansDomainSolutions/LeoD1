@@ -12,12 +12,13 @@ Forked from [Delacroix](https://github.com/NathansDomainSolutions/Delacroix) `cl
 | Crate | What |
 |---|---|
 | `galileo-core` | `Sensor` / `Event` interface, tent-kernel Hebbian links (R = 3, single pass), Huey diagonal + triangle rule + full-signature Torgerson space, phase channel (`START`, agreeing pairs), spreading activation (0.005 cut-off), `Manifold`, `CriterionPair` (Gower placement) |
-| `galileo-ecg` | Haar `Wavelet1DSensor` (encode/decode), synthetic ECG with injected PVC / missed beat / ST elevation / novel artifact, MIT-BIH WFDB loader stub, N = 1 evaluation |
+| `galileo-ecg` | Haar `Wavelet1DSensor` (encode/decode), synthetic ECG with injected PVC / missed beat / ST elevation / novel artifact, MIT-BIH WFDB loader (checksum-verified), N = 1 evaluation on synthetic and real records |
 
 ```sh
-cargo test --release                                       # 39 tests; 1 open target ignored
+cargo test --release                                       # 42 tests; 1 open target ignored
 cargo test --release -- --ignored                          # the open target (currently failing)
 cargo run --release -p galileo-ecg --example n1_report     # the two-stage readout
+cargo run --release -p galileo-ecg --example mitdb_report -- 100 119   # real records (see below)
 ```
 
 ## Two-stage readout
@@ -79,13 +80,51 @@ Phase verdict on patients 3, 7, 42 and 1000 (all checked by the tests):
 - To say anything, the geometry needs a link between a beat and the anchors, or a placement of only
   the phase-flagged tokens rather than the whole beat. Both need Oscar's decision.
 
+## Real MIT-BIH records 100 and 119 (MLII, out of the box)
+
+Download `100` and `119` (`.hea`, `.dat`, `.atr`) from https://physionet.org/files/mitdb/1.0.0/
+into `data/mitdb/` (gitignored). The loader converts samples to millivolts with the header's gain
+(200 per mV) and baseline (ADC zero 1024). It checks every channel against the header's first
+value and 16-bit checksum. The beat counts match PhysioNet: record 100 has 2239 N, 33 A and 1 V;
+record 119 has 1543 N and 444 V.
+
+Pipeline: one pass on the record's first 200 `N` beats, unlabelled. Every later beat is read by the
+phase verdict. Windows are 256 samples at 250 Hz, R at sample 100, raw millivolts: no filtering, no
+baseline removal, no scaling. Positive = any non-`N` beat.
+
+| Record | Baseline | N flagged (1 − specificity) | V flagged | A flagged | Sensitivity | Specificity |
+|---|---|---|---|---|---|---|
+| 100 | 200 N (2.7 min) | 552/2037 | 1/1 | 18/32 | 57.6% | 72.9% |
+| 119 | 200 N (4.0 min) | 176/1342 | 385/385 | — | 100% | 86.9% |
+| 100 | 400 N | 202/1837 | 1/1 | 16/29 | 56.7% | 89.0% |
+| 119 | 400 N | 86/1142 | 323/323 | — | 100% | 92.5% |
+| 100 | 800 N | 61/1437 | 1/1 | 12/27 | 46.4% | 95.8% |
+| 119 | 800 N | 48/742 | 244/244 | — | 100% | 93.5% |
+
+(A longer baseline leaves fewer beats to test, so the rows are not on identical beats.)
+
+What does not carry over from the synthetic data:
+- **Baseline wander is the main source of false alarms.** The `a4` band codes the absolute level,
+  so a level the baseline never had makes new tokens. On 119, 42% of the false alarms are beats
+  whose level lies outside the range of the 200 training beats, against 1.7% of correctly passed
+  beats. On 100 the figures are 12% vs 1%.
+- **Heart-rate changes** account for 26% of the false alarms on 100 (5% of passed beats). Those
+  beats' spacing to the neighbouring beats falls outside what the baseline saw. On 100 the false
+  alarms cluster about 100 ms before R (the P wave), which is also where an A beat differs. That
+  is why A beats are caught only 44–56% of the time.
+- **Quantization:** 100 fits: nothing is clamped, the largest |bin| is 5 and decode error is
+  0.26 mV. 119 does not fit: its level is −0.95 mV and its R wave 2.15 mV, so 0.9% of `a4` and
+  0.25% of `d4` coefficients clamp at ±10 and decode error reaches 0.72 mV.
+- **200 beats is 3–4 minutes.** Its ceilings do not cover the rest of a 30-minute strip, and
+  specificity falls in the last quarter.
+
 ## Status of the pieces
 
 - Wavelet sensor: deterministic, exactly invertible Haar transform. Fixed quantization steps of 0.5,
   0.4, 0.3, 0.25 and 0.25 mV for a4, d4, d3, d2 and d1. Normal beats reconstruct within 0.26 mV.
   Finer steps let ordinary noise drop as deeply as any anomaly.
-- WFDB loader: header, format-212 and MIT `.atr` parsing are unit-tested on hand-built bytes. It has
-  **not** been run on the real MIT-BIH files yet.
+- WFDB loader: header, format-212 and MIT `.atr` parsing are unit-tested on hand-built bytes and
+  verified on the real records 100 and 119 (first value, checksum, PhysioNet's beat counts).
 - Fixed while forking: Huey's `lengths` used to return silent zeros when faer did not converge. With
   737 never-fired tokens this collapsed the ruler to 0 for some patients. Lengths are now computed
   on the linked block, which is exact, and a failure is reported as an error. **The same silent
