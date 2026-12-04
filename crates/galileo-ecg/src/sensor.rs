@@ -9,10 +9,13 @@
 //! centre sample gives its grid position (`frame` samples per grid unit) and
 //! its scan slot (`position + 1`; slot 0 is the beat's `START` anchor).
 //!
-//! The coarsest approximation band `a_L` carries the window's level and
-//! everything below `fs / 2^(L+1)` (about 8 Hz at 250 Hz, L = 4). With
-//! `approx: false` it is left out of the token stream (Oscar, December 2026:
-//! baseline wander and DC offset made new tokens on real records).
+//! DC removal (Oscar, December 2026: baseline wander and DC offset made new
+//! tokens on real records). With `remove_dc` the window's own mean is
+//! subtracted before the transform: exactly the single DC coefficient of a
+//! full-depth Haar transform of the window, so every other part of `a_L`
+//! (P, T, ST, below about 8 Hz) is kept. `approx: false` would instead leave
+//! all of `a_L` out of the tokens; measured and not adopted (it cost ST
+//! elevation, missed beats and atrial beats).
 //!
 //! Inverse: each event's dequantized coefficient (`bin × step`) times its
 //! weight, then the inverse DWT; a band that makes no events contributes
@@ -37,6 +40,8 @@ pub struct Wavelet1DSensor {
     pub bins: i32,
     /// Does the coarsest approximation band `a_L` make tokens?
     pub approx: bool,
+    /// Subtract the window's mean (its full-depth DC) before the transform?
+    pub remove_dc: bool,
     /// Fixed quantization step per band: `[a_L, d_L, d_{L−1}, …, d_1]`.
     pub steps: Vec<f64>,
 }
@@ -44,13 +49,13 @@ pub struct Wavelet1DSensor {
 impl Default for Wavelet1DSensor {
     /// 256-sample beat windows (≈1 s at 250 Hz), 4 Haar levels, 8-sample
     /// slots (32 ms), 8 segments, bins −20..=20 (±10 clamped record 119's
-    /// R waves), `a4` left out of the tokens, steps (mV) 0.5, 0.4, 0.3,
+    /// R waves), window mean removed, steps (mV) 0.5, 0.4, 0.3,
     /// 0.25, 0.25 for a4, d4, d3, d2, d1. Steps this coarse keep the
     /// patient's own beat-to-beat noise inside one bin, so the phase channel
     /// hears morphology, not noise (finer steps: 0.25…0.04 gave the baseline
     /// itself drops as deep as any anomaly).
     fn default() -> Self {
-        Wavelet1DSensor { len: 256, levels: 4, frame: 8, segments: 8, bins: 20, approx: false, steps: vec![0.5, 0.4, 0.3, 0.25, 0.25] }
+        Wavelet1DSensor { len: 256, levels: 4, frame: 8, segments: 8, bins: 20, approx: true, remove_dc: true, steps: vec![0.5, 0.4, 0.3, 0.25, 0.25] }
     }
 }
 
@@ -85,11 +90,18 @@ impl Wavelet1DSensor {
         s..s + self.frame
     }
 
-    /// The part of `raw` the tokens carry: the window with the bands that make
-    /// no tokens (`a_L` when `approx` is off) removed, unquantized. What
+    /// The window with its mean removed if `remove_dc`, else as it is.
+    pub fn centred(&self, raw: &[f64]) -> Vec<f64> {
+        let mean = if self.remove_dc { raw.iter().sum::<f64>() / raw.len() as f64 } else { 0.0 };
+        raw.iter().map(|x| x - mean).collect()
+    }
+
+    /// The part of `raw` the tokens carry: the window without its mean (if
+    /// `remove_dc`) and without the bands that make no tokens (`a_L` when
+    /// `approx` is off), unquantized. What
     /// `decode` with all weights 1 reconstructs, to within quantization.
     pub fn tokenized(&self, raw: &[f64]) -> Vec<f64> {
-        let mut c = wavelet::forward(raw, self.levels);
+        let mut c = wavelet::forward(&self.centred(raw), self.levels);
         if !self.approx {
             for (site, k) in c.iter_mut().enumerate() {
                 if wavelet::locate(site, self.len, self.levels).0 == Band::Approx {
@@ -115,7 +127,7 @@ impl Sensor for Wavelet1DSensor {
 
     fn encode(&self, raw: &[f64]) -> Encoding {
         assert_eq!(raw.len(), self.len, "window length");
-        let c = wavelet::forward(raw, self.levels);
+        let c = wavelet::forward(&self.centred(raw), self.levels);
         let seg_len = self.len / self.segments;
         let mut events = Vec::with_capacity(c.len());
         let mut sites = Vec::with_capacity(c.len());
@@ -175,8 +187,10 @@ mod tests {
         let s = Wavelet1DSensor::default();
         let (a, b) = (s.encode(&wave()), s.encode(&wave()));
         assert_eq!(a, b);
-        assert_eq!(a.events.len(), 256 - 16, "a4's 16 coefficients make no tokens");
-        assert!(a.events.iter().all(|e| s.parts(e.token).0 != 0));
+        assert_eq!(a.events.len(), 256);
+        // Removing the mean changes only a4, by the same amount everywhere.
+        let shifted: Vec<f64> = wave().iter().map(|x| x + 0.9).collect();
+        assert_eq!(s.encode(&shifted), a, "a DC offset makes no new tokens");
         assert!(a.events.iter().all(|e| (e.token as usize) < s.vocabulary()));
         assert!(a.events.windows(2).all(|w| w[0].slot <= w[1].slot));
         assert_eq!(a.events.iter().map(|e| e.slot).max(), Some(32));
@@ -188,7 +202,7 @@ mod tests {
 
     #[test]
     fn decode_with_unit_weights_reconstructs_within_quantization() {
-        let s = Wavelet1DSensor { bins: 1000, approx: true, ..Wavelet1DSensor::default() };
+        let s = Wavelet1DSensor { bins: 1000, remove_dc: false, ..Wavelet1DSensor::default() };
         let x = wave();
         let enc = s.encode(&x);
         let y = s.decode(&enc, &vec![1.0; enc.events.len()]);

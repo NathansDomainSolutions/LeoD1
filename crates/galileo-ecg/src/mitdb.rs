@@ -92,7 +92,7 @@ pub fn fit(sensor: &Wavelet1DSensor, windows: &[Vec<f64>]) -> Fit {
     let bands = sensor.levels + 1;
     let mut f = Fit { coefficients: vec![0; bands], clamped: vec![0; bands], max_bin: vec![0; bands], ..Fit::default() };
     for w in windows {
-        let c = crate::wavelet::forward(w, sensor.levels);
+        let c = crate::wavelet::forward(&sensor.centred(w), sensor.levels);
         for (site, &x) in c.iter().enumerate() {
             let b = match crate::wavelet::locate(site, sensor.len, sensor.levels).0 {
                 crate::wavelet::Band::Approx => 0,

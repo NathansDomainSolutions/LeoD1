@@ -16,9 +16,12 @@ fn main() {
     let records = if records.is_empty() { vec!["100".into(), "119".into()] } else { records };
     let baseline = std::env::var("GALILEO_BASELINE").ok().map_or(BASELINE, |v| v.parse().expect("baseline"));
     let mut sensor = Wavelet1DSensor::default();
-    // Comparison hooks: GALILEO_APPROX=1 keeps a4 tokens; GALILEO_BINS=10.
-    if std::env::var("GALILEO_APPROX").is_ok_and(|v| v == "1") {
-        sensor.approx = true;
+    // Comparison hooks: GALILEO_APPROX=0 drops a4 tokens; GALILEO_DC=0 keeps the mean; GALILEO_BINS=10.
+    if std::env::var("GALILEO_APPROX").is_ok_and(|v| v == "0") {
+        sensor.approx = false;
+    }
+    if std::env::var("GALILEO_DC").is_ok_and(|v| v == "0") {
+        sensor.remove_dc = false;
     }
     if let Ok(v) = std::env::var("GALILEO_BINS") {
         sensor.bins = v.parse().expect("bins");
